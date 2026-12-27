@@ -32,14 +32,18 @@
 extern "C" {
 #include "viewer plugins.h"
 }
+#include "mpv/client.h" // types only; the functions are bound at run time
 
 // Exports a function from the DLL (replaces the .def file; build with -Wl,--kill-at).
 #define PLUGIN_EXPORT extern "C" __declspec(dllexport)
+
 
 // ================================================================ Settings
 
 static const UINT kCounterMs = 100; // page index and layers panel hide after this idle time
 static const DWORD kTurnTimeoutMs = 1000; // longest wait for Opus to load the next file
+static const DWORD kBacklogMs = 250; // how long after a load queued input can still be stale
+static const DWORD kEchoMs = 400; // one notch arriving by two routes arrives this close
 static const size_t kCacheMB = 512; // memory for extracted pages
 static const size_t kMaxFileBytes = 256u * 1024 * 1024; // largest single image file
 static const size_t kMaxPsdBytes = 1024u * 1024 * 1024; // largest PSD / PSB file
@@ -53,6 +57,8 @@ static const long long kMaxZoomPixels = 32000000LL; // largest rendered PDF page
 static const size_t kKeepFiles = 6; // standalone images kept ready per viewer
 static const int kBackColor = COLOR_BTNFACE; // fills any space around an image
 static const long long kLastPage = LLONG_MAX; // clamped to the last page
+static const SIZE kVideoSize = { 1280, 720 }; // reported before the real size is known
+static const SIZE kAudioSize = { 640, 360 };
 
 static HINSTANCE g_module;
 static const wchar_t kClass[] = L"DOpusImageViewer";
@@ -60,6 +66,7 @@ static const wchar_t kZoomClass[] = L"DOpusImageViewerZoom";
 static const UINT kStep = WM_APP + 1; // wParam = jump to an end, lParam = direction
 static const UINT kPrefetch = WM_APP + 2;
 static const UINT kLayersReady = WM_APP + 3; // a PSD has been composited again
+static const UINT kMpvEvent = WM_APP + 4; // libmpv has events waiting
 static const UINT_PTR kCounterTimer = 1;
 static const UINT_PTR kAnimTimer = 2;
 
@@ -77,6 +84,17 @@ static bool NaturalLess(const std::wstring& a, const std::wstring& b)
     return StrCmpLogicalW(a.c_str(), b.c_str()) < 0;
 }
 
+static std::string Utf8(const std::wstring& text)
+{
+    const int count = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, nullptr, 0,
+                                          nullptr, nullptr);
+    if (count <= 1) return std::string();
+    std::string out((size_t)count, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, text.c_str(), -1, &out[0], count, nullptr, nullptr);
+    out.resize((size_t)count - 1);
+    return out;
+}
+
 struct Lock {
     CRITICAL_SECTION& cs;
     explicit Lock(CRITICAL_SECTION& s) : cs(s) { EnterCriticalSection(&cs); }
@@ -84,6 +102,7 @@ struct Lock {
     Lock(const Lock&) = delete;
     Lock& operator=(const Lock&) = delete;
 };
+
 
 // ================================================================ File types
 
@@ -104,6 +123,19 @@ static bool IsSupportedImage(const wchar_t* path)
     return HasExt(path, { L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".webp",
                           L".jxl", L".gif" });
 }
+// Formats played by libmpv. Keep DVP_IdentifyW in step with these lists.
+static bool IsVideo(const wchar_t* path)
+{
+    return HasExt(path, { L".mp4", L".m4v", L".mkv", L".webm", L".avi", L".mov", L".wmv",
+                          L".flv", L".ts", L".m2ts", L".mts", L".mpg", L".mpeg", L".vob",
+                          L".ogv", L".3gp" });
+}
+static bool IsAudio(const wchar_t* path)
+{
+    return HasExt(path, { L".mp3", L".m4a", L".aac", L".flac", L".wav", L".ogg",
+                          L".opus", L".wma" });
+}
+static bool IsMedia(const wchar_t* path) { return IsVideo(path) || IsAudio(path); }
 
 // Opens for reading without blocking renames or deletion.
 static HANDLE OpenShared(const wchar_t* path, DWORD flags)
@@ -146,26 +178,34 @@ static Stamp FileStamp(const wchar_t* path)
     return s;
 }
 
+
 // ================================================================ Libraries
 
-// Loads a DLL from a folder below the plugin's own folder (codec\ by default).
-// The altered search path makes its companion DLLs resolve from that folder too.
-static HMODULE LoadLocal(const wchar_t* name, const wchar_t* folder = L"codec\\")
+// Full path of a file or folder below the plugin's own folder.
+static std::wstring LocalPath(const wchar_t* relative)
 {
     wchar_t module[32768] = {};
     GetModuleFileNameW(g_module, module, 32768);
     std::wstring path = module;
     path.erase(path.find_last_of(L"\\/") + 1);
-    path += folder;
-    path += name;
+    path += relative;
+    return path;
+}
+
+// Loads a DLL from a folder below the plugin's own folder (codec\ by default).
+// The altered search path makes its companion DLLs resolve from that folder too.
+static HMODULE LoadLocal(const wchar_t* name, const wchar_t* folder = L"codec\\")
+{
+    const std::wstring path = LocalPath(folder) + name;
     return LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
 }
 
 // Returns the first codec DLL that loads and really exports the wanted function.
-static HMODULE LoadAnyLocal(std::initializer_list<const wchar_t*> names, const char* required)
+static HMODULE LoadAnyLocal(std::initializer_list<const wchar_t*> names, const char* required,
+                            const wchar_t* folder = L"codec\\")
 {
     for (const wchar_t* name : names) {
-        HMODULE dll = LoadLocal(name);
+        HMODULE dll = LoadLocal(name, folder);
         if (!dll) continue;
         if (GetProcAddress(dll, required)) return dll;
         FreeLibrary(dll);
@@ -179,6 +219,48 @@ static void Bind(HMODULE dll, T& fn, const char* name)
     fn = dll ? reinterpret_cast<T>(reinterpret_cast<void*>(GetProcAddress(dll, name)))
              : nullptr;
 }
+
+
+// ================================================================ libmpv
+
+// Only functions present in both client API 1.x and 2.x are used.
+// The DLL is never unloaded, because it may own threads of its own.
+struct MpvApi {
+    decltype(&::mpv_create) create;
+    decltype(&::mpv_initialize) initialize;
+    decltype(&::mpv_terminate_destroy) terminate;
+    decltype(&::mpv_set_option_string) setOption;
+    decltype(&::mpv_set_property_async) setPropertyAsync;
+    decltype(&::mpv_command_async) commandAsync;
+    decltype(&::mpv_observe_property) observe;
+    decltype(&::mpv_wait_event) waitEvent;
+    decltype(&::mpv_set_wakeup_callback) setWakeup;
+    bool ok = false;
+
+    MpvApi()
+    {
+        HMODULE dll = LoadAnyLocal({ L"libmpv-1.dll", L"libmpv-2.dll", L"mpv-2.dll" },
+                                   "mpv_create", L"codec\\mpv\\");
+        Bind(dll, create, "mpv_create");
+        Bind(dll, initialize, "mpv_initialize");
+        Bind(dll, terminate, "mpv_terminate_destroy");
+        Bind(dll, setOption, "mpv_set_option_string");
+        Bind(dll, setPropertyAsync, "mpv_set_property_async");
+        Bind(dll, commandAsync, "mpv_command_async");
+        Bind(dll, observe, "mpv_observe_property");
+        Bind(dll, waitEvent, "mpv_wait_event");
+        Bind(dll, setWakeup, "mpv_set_wakeup_callback");
+        ok = create && initialize && terminate && setOption && setPropertyAsync &&
+             commandAsync && observe && waitEvent && setWakeup;
+    }
+};
+
+static const MpvApi& GetMpv()
+{
+    static MpvApi api;
+    return api;
+}
+
 
 // ================================================================ Image libraries
 
@@ -295,6 +377,7 @@ static const Codecs& GetCodecs()
     return codecs;
 }
 
+
 // ================================================================ Images
 
 static bool SizeAllowed(long long w, long long h)
@@ -342,6 +425,7 @@ static void FlattenAlpha(Image& img)
         }
     }
 }
+
 
 // ================================================================ Scaling math
 
@@ -467,6 +551,7 @@ static bool Resample(const Image& src, SIZE size, Image& out, const volatile boo
     }
     return out.Allocate(size.cx, size.cy) && Downscale(*from, out, stop);
 }
+
 
 // ================================================================ PDF (pdfium.dll)
 
@@ -672,6 +757,7 @@ struct PdfDocument {
     }
 };
 
+
 // ================================================================ Animation decoder
 
 // Decodes one frame at a time. wuffs.dll keeps the composited canvas.
@@ -724,6 +810,7 @@ struct AnimPlayer {
     }
 };
 
+
 // ================================================================ Pictures
 
 struct Picture {
@@ -757,6 +844,7 @@ static void Shrink(Picture& pic, SIZE box, const volatile bool& stop)
     if (size.cx >= pic.full.width || size.cy >= pic.full.height) return;
     if (!Resample(pic.full, size, pic.fit, stop)) pic.fit = Image();
 }
+
 
 // ================================================================ PSD (psd_sdk.dll)
 
@@ -1288,6 +1376,7 @@ struct PsdDocument {
     }
 };
 
+
 // ================================================================ Decoding
 
 using JpegPtr = std::unique_ptr<void, int (*)(void*)>;
@@ -1510,6 +1599,7 @@ static bool Decode(const Bytes& bytes, Picture& pic, SIZE screen, const volatile
     return ok;
 }
 
+
 // ================================================================ 7-Zip interfaces
 
 #define SEVENZIP_IID(name, group, id) \
@@ -1627,6 +1717,7 @@ struct ExtractCallback : ComObject<IExtractCallback_> {
     STDMETHODIMP SetOperationResult(INT32) override { return S_OK; }
 };
 
+
 // ================================================================ ZIP archive
 
 typedef HRESULT(WINAPI* CreateObjectFn)(const GUID*, const GUID*, void**);
@@ -1708,6 +1799,7 @@ struct Archive {
         return !pages.empty();
     }
 };
+
 
 // ================================================================ Dimension probe
 
@@ -1820,6 +1912,7 @@ static bool ProbeFile(const wchar_t* path, SIZE& size)
     return total > (long long)data.size() &&
            ReadStart(path, data, kMaxFileBytes) > 0 && ProbeData(data, size);
 }
+
 
 // ================================================================ Background loading
 
@@ -2261,6 +2354,7 @@ void Session::PsdLoop()
     LeaveCriticalSection(&cs);
 }
 
+
 // ================================================================ Viewer
 
 // The image files of one folder, in name order.
@@ -2297,6 +2391,22 @@ struct Viewer {
     bool layers = false; // the layers panel is up (mouse only)
     POINT last = {};
     HHOOK keys = nullptr; // keyboard interception
+
+    // Input gate
+    bool owns = false; // a file was given to this window and has not been cleared
+    uint32_t generation = 0; // counts loads
+    int turnDir = 0; // direction of the file requested from Opus, or 0
+    DWORD turnAt = 0; // when it was requested
+    bool turnLoading = false; // that file has arrived but is not shown yet
+
+    // Video and audio
+    mpv_handle* player = nullptr; // created for the first media file
+    HWND host = nullptr; // disabled child window that mpv draws into
+    bool media = false, audio = false; // a media file is current
+    bool mpvAccepted = false; // mpv has taken the current loadfile command
+    bool mpvButton = false; // left button is held down on the video
+    SIZE video = {}; // video size last reported by mpv
+    std::wstring mediaName;
 
     size_t frame = 0; // current animation frame
     uint32_t played = 0; // completed animation loops
@@ -2377,6 +2487,7 @@ static SIZE Box(HWND hwnd)
     if (IsRectEmpty(&rc)) return ScreenSize(hwnd);
     return { Width(rc), Height(rc) };
 }
+
 
 // ================================================================ Drawing
 
@@ -2548,7 +2659,7 @@ static void DrawCounter(HDC dc, const RECT& rc, const Viewer* v)
     if (number && v->counter && v->session && v->session->Paged()) {
         text = position(v->page, *v->session);
         if (v->inner && v->inner->pdf) // the page within a PDF inside a ZIP
-            text += L"  (" + position(v->sub, *v->inner) + L")";
+            text += L" (" + position(v->sub, *v->inner) + L")";
     }
     if (text.empty()) return;
 
@@ -2583,6 +2694,7 @@ static void DrawCounter(HDC dc, const RECT& rc, const Viewer* v)
         DrawTextW(dc, text.c_str(), -1, &line, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
 }
+
 
 // ================================================================ Layers panel
 
@@ -2642,8 +2754,8 @@ static void DrawPanel(HDC dc, const RECT& area, Viewer* v)
     const UINT format = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
     const int origin = v->panel.top - v->leading - v->scroll;
     // Only rows that intersect the panel are visited.
-    const int first = std::max(0, static_cast<int>(v->panel.top - origin) / v->rowHeight);
-    for (int n = first; n < (int)v->rows.size(); ++n) {
+    for (int n = std::max(0, (int)((v->panel.top - origin) / v->rowHeight));
+         n < (int)v->rows.size(); ++n) {
         const PanelRow& row = v->rows[n];
         const int top = origin + n * v->rowHeight;
         if (top >= v->panel.bottom) break;
@@ -2718,6 +2830,7 @@ static void Paint(HWND hwnd, Viewer* v)
     }
     EndPaint(hwnd, &ps);
 }
+
 
 // ================================================================ Fullscreen zoom
 
@@ -2833,6 +2946,7 @@ static void BeginZoom(HWND hwnd, Viewer* v)
     UpdateZoom(v, true);
 }
 
+
 // ================================================================ Animation
 
 // Schedules against a running deadline, so decode time does not slow playback.
@@ -2878,25 +2992,103 @@ static void NextFrame(HWND hwnd, Viewer* v)
     if (v->zoom) RedrawNow(v->zoom);
 }
 
+
 // ================================================================ Input gate
 
-// Kept per thread rather than per viewer, so it survives a new viewer window.
-struct InputGate {
-    DWORD ready = 0; // when the current image appeared
-    DWORD turnStart = 0; // when the next file was requested from Opus
-    int turning = 0; // direction of that request: -1, +1, or 0 for none
-};
-static thread_local InputGate t_gate;
-
-static void MarkReady() { t_gate.ready = GetTickCount(); }
-
-// True for input that was generated before the current image appeared.
-static bool OlderThanImage(DWORD time) { return (LONG)(time - t_gate.ready) < 0; }
-
-// True while Opus has not yet loaded the file requested in this direction.
-static bool Turning(int dir)
+// Build with -DVIEWER_TRACE and watch the output in DebugView.
+template <class... A>
+static void Trace(const wchar_t* format, A... args)
 {
-    return t_gate.turning == dir && GetTickCount() - t_gate.turnStart < kTurnTimeoutMs;
+#ifdef VIEWER_TRACE
+    wchar_t line[256];
+    wsprintfW(line, format, args...);
+    OutputDebugStringW(line);
+#else
+    (void)format;
+    using Unused = int[];
+    (void)Unused{ 0, ((void)args, 0)... };
+#endif
+}
+
+static const int kByHost = 1, kByWindow = 2; // the two routes of a wheel event
+
+struct WheelSeen {
+    DWORD time, tick; // message time and arrival time
+    int delta;
+    int route; // 0 = unused or already paired
+};
+
+// Kept per thread, so it survives a new viewer window.
+struct InputState {
+    DWORD ready = 0; // when content last appeared
+    int calling = 0; // direction of a DVPN_BUTTONACTION in progress
+    WheelSeen wheel[8] = {};
+    unsigned next = 0;
+    WPARAM key = 0; // the last step key acted on
+    LPARAM keyFlags = 0;
+    DWORD keyTime = 0;
+};
+static thread_local InputState t_input;
+
+static void MarkReady() { t_input.ready = GetTickCount(); }
+
+// True for input that was queued before the current content appeared. The test
+// expires, so that an odd timestamp can never block input for long.
+static bool OlderThanContent(DWORD time)
+{
+    return (LONG)(time - t_input.ready) < 0 && GetTickCount() - t_input.ready < kBacklogMs;
+}
+
+// True while a requested file is outstanding. Before it arrives only the same
+// direction is blocked, so reversing at the end of the list works at once.
+// The same direction also stays blocked until Opus returns from the request, even
+// if the new file was already shown during that call.
+static bool Blocked(const Viewer* v, int dir)
+{
+    if (t_input.calling == dir) return true;
+    if (!v || !v->turnDir || GetTickCount() - v->turnAt >= kTurnTimeoutMs) return false;
+    return v->turnLoading || v->turnDir == dir;
+}
+
+static void ReleaseTurn(Viewer* v)
+{
+    v->turnDir = 0;
+    v->turnLoading = false;
+}
+
+// The requested content is now visible, or has failed.
+static void FinishTurn(Viewer* v)
+{
+    if (!v->turnDir) return;
+    ReleaseTurn(v);
+    MarkReady();
+}
+
+// True if this is the second delivery of a wheel event, by the other route.
+// Events from the same route are never merged.
+static bool IsEcho(int route, int delta, DWORD time)
+{
+    const DWORD now = GetTickCount();
+    for (WheelSeen& s : t_input.wheel) {
+        if (s.route && s.route != route && s.delta == delta &&
+            (s.time == time || now - s.tick <= kEchoMs)) {
+            s.route = 0; // paired
+            return true;
+        }
+    }
+    t_input.wheel[t_input.next++ % 8] = { time, now, delta, route };
+    return false;
+}
+
+// True if this exact key message has been acted on already.
+static bool RepeatedKey(WPARAM key, LPARAM flags, DWORD time)
+{
+    if (t_input.key == key && t_input.keyFlags == flags && t_input.keyTime == time)
+        return true;
+    t_input.key = key;
+    t_input.keyFlags = flags;
+    t_input.keyTime = time;
+    return false;
 }
 
 static bool IsBackKey(WPARAM key)
@@ -2910,13 +3102,14 @@ static bool IsStepKey(WPARAM key)
 }
 
 // True if a step key must be ignored. Auto-repeats count only while the key is
-// really held down, and only if they are newer than the image on screen.
-static bool StaleKey(WPARAM key, LPARAM flags, DWORD time)
+// really held down, and only if they are newer than the content on screen.
+static bool StaleKey(const Viewer* v, WPARAM key, LPARAM flags, DWORD time)
 {
-    if (Turning(IsBackKey(key) ? -1 : 1)) return true;
+    if (Blocked(v, IsBackKey(key) ? -1 : 1)) return true;
     if (!(flags & (1L << 30))) return false; // a fresh press
-    return !(GetAsyncKeyState((int)key) & 0x8000) || OlderThanImage(time);
+    return !(GetAsyncKeyState((int)key) & 0x8000) || OlderThanContent(time);
 }
+
 
 // ================================================================ Pages
 
@@ -2951,6 +3144,221 @@ static void NotifySize(HWND hwnd, Viewer* v)
     nm.hdr.code = static_cast<UINT>(DVPN_SIZECHANGE);
     nm.szSize = v->size;
     SendMessageW(GetParent(hwnd), WM_NOTIFY, nm.hdr.idFrom, reinterpret_cast<LPARAM>(&nm));
+}
+
+
+// ================================================================ Video and audio
+
+// Every call here is asynchronous: mpv's video thread needs this thread to keep
+// handling window messages, so waiting for the player could deadlock.
+static void MpvCommand(const Viewer* v, std::initializer_list<const char*> list)
+{
+    if (!v->player) return;
+    std::vector<const char*> args(list);
+    args.push_back(nullptr);
+    GetMpv().commandAsync(v->player, 0, args.data());
+}
+
+static void MpvSet(const Viewer* v, const char* name, const char* value)
+{
+    if (v->player)
+        GetMpv().setPropertyAsync(v->player, 0, name, MPV_FORMAT_STRING, &value);
+}
+
+static void MpvMouse(const Viewer* v, LPARAM lp)
+{
+    const std::string x = std::to_string(GET_X_LPARAM(lp));
+    const std::string y = std::to_string(GET_Y_LPARAM(lp));
+    MpvCommand(v, { "mouse", x.c_str(), y.c_str() });
+}
+
+// Called on an mpv thread.
+static void WakeMpv(void* window)
+{
+    PostMessageW(static_cast<HWND>(window), kMpvEvent, 0, 0);
+}
+
+static void LayoutHost(HWND hwnd, const Viewer* v)
+{
+    if (!v->host) return;
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    MoveWindow(v->host, 0, 0, rc.right, rc.bottom, TRUE);
+}
+
+static bool EnsureMpv(HWND hwnd, Viewer* v)
+{
+    if (v->player) return true;
+    const MpvApi& api = GetMpv();
+    if (!api.ok) return false;
+    // Disabled, so that neither it nor mpv's window inside it ever receives input.
+    if (!v->host)
+        v->host = CreateWindowExW(0, L"Static", L"",
+                                  WS_CHILD | WS_DISABLED | WS_CLIPCHILDREN | SS_BLACKRECT,
+                                  0, 0, 0, 0, hwnd, nullptr, g_module, nullptr);
+    if (!v->host) return false;
+
+    mpv_handle* player = api.create();
+    if (!player) return false;
+    const std::string wid = std::to_string((uint32_t)(uintptr_t)v->host);
+    const std::string dir = Utf8(LocalPath(L"codec\\mpv"));
+
+    // mpv.conf is read during initialization and may override the defaults.
+    const char* options[][2] = {
+        { "config-dir", dir.c_str() }, // mpv.conf, input.conf, scripts, fonts, shaders
+        { "config", "yes" },
+        { "load-scripts", "yes" },
+        { "wid", wid.c_str() },
+        { "osc", "yes" },
+        { "input-default-bindings", "yes" },
+        { "input-vo-keyboard", "no" },
+        { "input-media-keys", "no" },
+        { "keep-open", "yes" },
+        { "idle", "yes" },
+        { "hwdec", "auto-copy" },
+    };
+    for (const auto& option : options) api.setOption(player, option[0], option[1]);
+    if (api.initialize(player) < 0) {
+        api.terminate(player);
+        return false;
+    }
+    api.observe(player, 0, "dwidth", MPV_FORMAT_INT64);
+    api.observe(player, 0, "dheight", MPV_FORMAT_INT64);
+    v->player = player;
+    api.setWakeup(player, WakeMpv, hwnd);
+    return true;
+}
+
+static DWORD WINAPI TerminateMpv(void* player)
+{
+    GetMpv().terminate(static_cast<mpv_handle*>(player));
+    return 0;
+}
+
+// Destroys the player and releases its file before returning.
+static void CloseMpv(Viewer* v)
+{
+    mpv_handle* player = v->player;
+    if (!player) return;
+    v->player = nullptr;
+    GetMpv().setWakeup(player, nullptr, nullptr);
+
+    HANDLE thread = CreateThread(nullptr, 0, TerminateMpv, player, 0, nullptr);
+    if (!thread) return; // leaking is safer than deadlocking
+    // Keep answering messages sent by mpv's window while it shuts down.
+    while (MsgWaitForMultipleObjects(1, &thread, FALSE, INFINITE, QS_SENDMESSAGE) ==
+           WAIT_OBJECT_0 + 1) {
+        MSG msg;
+        PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+    }
+    CloseHandle(thread);
+}
+
+static void StopMedia(HWND hwnd, Viewer* v)
+{
+    if (!v->media) return;
+    v->media = v->audio = false;
+    v->mpvAccepted = false;
+    if (v->mpvButton) {
+        v->mpvButton = false;
+        MpvCommand(v, { "keyup", "MBTN_LEFT" });
+        if (GetCapture() == hwnd) ReleaseCapture();
+    }
+    MpvCommand(v, { "stop" });
+    if (v->host) ShowWindow(v->host, SW_HIDE);
+}
+
+static bool LoadMedia(HWND hwnd, Viewer* v, const wchar_t* path)
+{
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES || !EnsureMpv(hwnd, v))
+        return false;
+    const uint32_t generation = v->generation;
+    v->shown.reset();
+    SetRectEmpty(&v->view);
+    v->counter = v->layers = false;
+    v->media = true;
+    v->audio = IsAudio(path);
+    v->mediaName = PathFindFileNameW(path);
+
+    const std::string file = Utf8(path);
+    MpvSet(v, "force-window", v->audio ? "yes" : "no"); // controls for audio files
+    MpvSet(v, "pause", "no");
+    // The reply carries the load number, which identifies errors for this file.
+    const char* args[] = { "loadfile", file.c_str(), "replace", nullptr };
+    v->mpvAccepted = false;
+    if (GetMpv().commandAsync(v->player, v->generation, args) < 0) return false;
+
+    v->size = v->audio ? kAudioSize : kVideoSize;
+    LayoutHost(hwnd, v);
+    ShowWindow(v->host, SW_SHOWNA);
+    // Keeps wheel and key messages coming to ViewerProc. Focus is never taken
+    // from another top-level window.
+    const HWND focus = GetFocus();
+    if (focus && GetAncestor(focus, GA_ROOT) == GetAncestor(hwnd, GA_ROOT))
+        SetFocus(hwnd);
+    NotifySize(hwnd, v);
+    RedrawNow(hwnd);
+
+    // Opus's turn ends here; the decoder may take much longer to start.
+    // Skipped if another load arrived while the calls above were running.
+    if (generation == v->generation) {
+        FinishTurn(v);
+        MarkReady();
+    }
+    return true;
+}
+
+static void ShowPlayError(HWND hwnd, Viewer* v)
+{
+    v->message = L"Cannot play " + v->mediaName;
+    ShowWindow(v->host, SW_HIDE);
+    FinishTurn(v);
+    Redraw(hwnd);
+}
+
+static void HandleMpvEvents(HWND hwnd, Viewer* v)
+{
+    while (v->player) {
+        const mpv_event* event = GetMpv().waitEvent(v->player, 0);
+        if (event->event_id == MPV_EVENT_NONE) break;
+
+        if (event->event_id == MPV_EVENT_SHUTDOWN) { // a script or control quit mpv
+            StopMedia(hwnd, v);
+            CloseMpv(v);
+            FinishTurn(v);
+            Redraw(hwnd);
+            break;
+        }
+        bool resized = event->event_id == MPV_EVENT_VIDEO_RECONFIG;
+        if (event->event_id == MPV_EVENT_COMMAND_REPLY) {
+            if (v->media && event->reply_userdata == v->generation) {
+                v->mpvAccepted = true;
+                if (event->error < 0) ShowPlayError(hwnd, v);
+            }
+        } else if (event->event_id == MPV_EVENT_FILE_LOADED ||
+                   event->event_id == MPV_EVENT_PLAYBACK_RESTART) {
+            // Not gated on mpvAccepted. turnLoading keeps a late event from the old
+            // file from releasing a turn whose file has not arrived yet.
+            if (v->media && v->turnLoading) {
+                Trace(L"viewer: shown media load=%u\n", v->generation);
+                FinishTurn(v);
+            }
+        } else if (event->event_id == MPV_EVENT_PROPERTY_CHANGE) {
+            const auto* p = static_cast<const mpv_event_property*>(event->data);
+            const LONG value = p->format == MPV_FORMAT_INT64
+                                   ? (LONG)*static_cast<const int64_t*>(p->data) : 0;
+            if (strcmp(p->name, "dwidth") == 0) v->video.cx = value;
+            else v->video.cy = value;
+            resized = true;
+        } else if (event->event_id == MPV_EVENT_END_FILE && v->media && v->mpvAccepted) {
+            const auto* end = static_cast<const mpv_event_end_file*>(event->data);
+            if (end->reason == MPV_END_FILE_REASON_ERROR) ShowPlayError(hwnd, v);
+        }
+        if (resized && v->media && !v->audio && v->video.cx > 0 && v->video.cy > 0) {
+            v->size = v->video;
+            NotifySize(hwnd, v);
+        }
+    }
 }
 
 // Paints the picture before returning.
@@ -3013,7 +3421,10 @@ static void DropInner(HWND hwnd, Viewer* v)
     v->rows.clear();
     SetRectEmpty(&v->panel);
     v->scroll = 0;
-    if (v->inner) Retire(v, std::move(v->inner)); // the move leaves 'inner' empty
+    if (v->inner) {
+        Retire(v, std::move(v->inner));
+        v->inner.reset();
+    }
     v->sub = 0;
 }
 
@@ -3083,9 +3494,29 @@ static void ShowPage(HWND hwnd, Viewer* v, long long page, long long sub)
 // Only one step can be waiting at a time, so steps never pile up.
 static void StepPage(HWND hwnd, Viewer* v, int direction, bool jump = false)
 {
-    if (!v->session || v->pending) return;
+    if (!v->owns || v->pending) return;
     v->dir = direction;
-    v->pending = PostMessageW(hwnd, kStep, jump, direction) != FALSE;
+    // The load number lets a step aimed at an earlier file be dropped.
+    const WPARAM step = ((WPARAM)v->generation << 1) | (jump ? 1 : 0);
+    v->pending = PostMessageW(hwnd, kStep, step, direction) != FALSE;
+}
+
+// Asks Opus for the neighbouring file, once. Opus may load the file or destroy this
+// window during the call, so v must not be used afterwards.
+static void Turn(HWND hwnd, Viewer* v, int dir)
+{
+    if (Blocked(v, dir)) return;
+    v->turnDir = dir;
+    v->turnAt = GetTickCount();
+    v->turnLoading = false;
+    v->wheel = 0;
+    Trace(L"viewer: turn %d window=%u\n", dir, (unsigned)(uintptr_t)hwnd);
+    const UINT_PTR action = dir < 0 ? DVIEWERACTION_PREV : DVIEWERACTION_NEXT;
+    NMHDR nmh = { hwnd, action, static_cast<UINT>(DVPN_BUTTONACTION) };
+    const int outer = t_input.calling;
+    t_input.calling = dir;
+    SendMessageW(GetParent(hwnd), WM_NOTIFY, nmh.idFrom, reinterpret_cast<LPARAM>(&nmh));
+    t_input.calling = outer;
 }
 
 // Scrolls the layers panel if the cursor is over it.
@@ -3100,16 +3531,22 @@ static bool ScrollPanel(HWND hwnd, Viewer* v, WPARAM wp)
 
 // Returns false only when nothing is open, so Opus can handle the wheel.
 // One event moves at most one page, so every page is displayed.
-static bool HandleWheel(HWND hwnd, Viewer* v, WPARAM wp)
+static bool HandleWheel(HWND hwnd, Viewer* v, WPARAM wp, int route)
 {
     if (v->session) ShowPanel(hwnd, v);
     if (ScrollPanel(hwnd, v, wp)) return true;
+    if (!v->owns) return t_input.calling != 0; // a new window during a turn
     const int delta = GET_WHEEL_DELTA_WPARAM(wp);
-    if (Turning(delta > 0 ? -1 : 1) || OlderThanImage((DWORD)GetMessageTime())) {
-        v->wheel = 0; // swallow it
-        return true;
+    if (!delta) return true;
+    const DWORD time = (DWORD)GetMessageTime();
+    Trace(L"viewer: wheel host=%d delta=%d msg=%lu now=%lu\n",
+          route == kByHost ? 1 : 0, delta, time, GetTickCount());
+    // A send from another thread has no usable message time.
+    if (IsEcho(route, delta, time) || Blocked(v, delta > 0 ? -1 : 1) ||
+        (!InSendMessage() && OlderThanContent(time))) {
+        Trace(L"viewer: wheel ignored msg=%lu now=%lu\n", time, GetTickCount());
+        return true; // the partial notch is kept
     }
-    if (!v->session) return false;
     v->wheel += delta;
     const int notches = v->wheel / WHEEL_DELTA;
     v->wheel %= WHEEL_DELTA;
@@ -3117,22 +3554,56 @@ static bool HandleWheel(HWND hwnd, Viewer* v, WPARAM wp)
     return true;
 }
 
+// Keys during playback. Anything not used here is left to Opus.
+static bool MediaKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags, DWORD time)
+{
+    if (IsStepKey(key)) {
+        if (GetKeyState(VK_SHIFT) < 0) {
+            const char* name = key == VK_LEFT ? "Shift+LEFT" :
+                               key == VK_RIGHT ? "Shift+RIGHT" :
+                               key == VK_UP ? "Shift+UP" :
+                               key == VK_DOWN ? "Shift+DOWN" : nullptr;
+            if (name) {
+                MpvCommand(v, { "keypress", name });
+                return true;
+            }
+        }
+        if (!StaleKey(v, key, flags, time) && !RepeatedKey(key, flags, time))
+            StepPage(hwnd, v, IsBackKey(key) ? -1 : 1);
+        return true;
+    }
+
+    BYTE state[256];
+    wchar_t text[8] = {};
+    if (!GetKeyboardState(state) ||
+        ToUnicode((UINT)key, (UINT)((flags >> 16) & 0xFF), state, text, 8,
+                  4 /* leave the keyboard state alone */) != 1)
+        return false;
+    // Space and Escape stay with Opus. 'q' would quit the player.
+    if (text[0] <= L' ' || text[0] == 127 || text[0] == L'q' || text[0] == L'Q')
+        return false;
+    const std::string name = text[0] == L'#' ? "SHARP" : Utf8(text);
+    MpvCommand(v, { "keypress", name.c_str() });
+    return true;
+}
+
 // False leaves the key (Space included) to Opus / QuickShow.
 static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags, DWORD time)
 {
     if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0) return false;
+    if (v->media) return MediaKey(hwnd, v, key, flags, time);
     // Swallowed even with no file open, so Opus cannot act on a stale repeat.
     const bool step = IsStepKey(key);
-    if (step && StaleKey(key, flags, time)) return true;
+    if (step && StaleKey(v, key, flags, time)) return true;
+    if (step && v->owns) {
+        if (!RepeatedKey(key, flags, time)) StepPage(hwnd, v, IsBackKey(key) ? -1 : 1);
+        return true;
+    }
     if (!v->session) return false;
 
     if (key == VK_ESCAPE) {
         if (!v->zooming) return false; // let Opus close the viewer as usual
         EndZoom(hwnd, v);
-        return true;
-    }
-    if (step) {
-        StepPage(hwnd, v, IsBackKey(key) ? -1 : 1);
         return true;
     }
     if (key != VK_HOME && key != VK_END) return false;
@@ -3147,7 +3618,27 @@ static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags, DWORD time
     return true;
 }
 
+
 // ================================================================ Keyboard hook
+
+static BOOL CALLBACK MatchViewer(HWND child, LPARAM result)
+{
+    wchar_t cls[64] = {};
+    GetClassNameW(child, cls, 64);
+    if (lstrcmpW(cls, kClass) != 0 || !IsWindowVisible(child) ||
+        GetWindowThreadProcessId(child, nullptr) != GetCurrentThreadId())
+        return TRUE; // keep looking
+    *reinterpret_cast<HWND*>(result) = child;
+    return FALSE;
+}
+
+// The plugin viewer at any depth below a window.
+static HWND FindViewerChild(HWND root)
+{
+    HWND found = nullptr;
+    EnumChildWindows(root, MatchViewer, reinterpret_cast<LPARAM>(&found));
+    return found;
+}
 
 // Finds the plugin viewer that a key message belongs to.
 static HWND ViewerFor(HWND target)
@@ -3162,7 +3653,7 @@ static HWND ViewerFor(HWND target)
     HWND root = GetAncestor(target, GA_ROOT);
     GetClassNameW(root, cls, 64);
     if (!SameName(cls, L"dopus.viewpicframe")) return nullptr;
-    return FindWindowExW(root, nullptr, kClass, nullptr);
+    return FindViewerChild(root);
 }
 
 // Sees key presses before Opus turns them into its own shortcuts.
@@ -3176,12 +3667,13 @@ static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
                 HandleKey(viewer, v, m->wParam, m->lParam, m->time))
                 m->message = WM_NULL; // consumed
         } else if (IsStepKey(m->wParam) && (m->lParam & (1L << 30)) &&
-                   StaleKey(m->wParam, m->lParam, m->time)) {
+                   StaleKey(nullptr, m->wParam, m->lParam, m->time)) {
             m->message = WM_NULL; // stale repeat aimed at the Opus file list
         }
     }
     return CallNextHookEx(nullptr, code, wp, lp);
 }
+
 
 // ================================================================ Loading
 
@@ -3277,6 +3769,7 @@ static void Prefetch(HWND hwnd, Viewer* v)
 static void Unload(HWND hwnd, Viewer* v)
 {
     KillTimer(hwnd, kAnimTimer);
+    StopMedia(hwnd, v);
     EndZoom(hwnd, v);
     DropInner(hwnd, v);
     if (v->session) {
@@ -3293,26 +3786,42 @@ static void Unload(HWND hwnd, Viewer* v)
 static void Clear(HWND hwnd, Viewer* v)
 {
     KillTimer(hwnd, kCounterTimer);
+    v->owns = false;
     Unload(hwnd, v);
     v->shown.reset();
     SetRectEmpty(&v->view);
     v->counter = v->layers = false;
 }
 
-// Returns once the image is on screen.
+// Returns once the image is on screen, or once playback has been requested.
 static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
 {
-    // True if this file was reached by going past the previous or next end.
-    const bool turned = Turning(-1) || Turning(1);
+    // True if this file was requested by a turn.
+    const bool turned = t_input.calling || Blocked(v, -1) || Blocked(v, 1);
+    if (!turned) {
+        ReleaseTurn(v); // forget an expired one
+    } else if (!v->turnDir) { // a new window created during a turn
+        v->turnDir = t_input.calling;
+        v->turnAt = GetTickCount();
+    }
+    v->turnLoading = v->turnDir != 0;
+    const uint32_t generation = ++v->generation;
+    v->pending = false; // any posted step belongs to the old file
+    v->owns = path != nullptr;
+    Trace(L"viewer: load=%u turned=%d\n", generation, turned ? 1 : 0);
 
-    // On every way out: the requested file has arrived, and older input is stale.
+    // On every way out, unless a newer load has taken over.
     struct Finished {
+        Viewer* v;
+        uint32_t generation;
         ~Finished()
         {
-            t_gate.turning = 0;
+            if (generation != v->generation) return;
+            Trace(L"viewer: shown load=%u\n", generation);
+            ReleaseTurn(v);
             MarkReady();
         }
-    } finished;
+    } finished = { v, generation };
 
     Unload(hwnd, v);
     Reap(v);
@@ -3322,6 +3831,10 @@ static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
     };
     if (!path) return fail();
     try {
+        if (IsMedia(path)) {
+            if (!LoadMedia(hwnd, v, path)) return fail();
+            return TRUE;
+        }
         v->session = Acquire(hwnd, v, path);
         if (!v->session) return fail();
         v->session->SetBox(Box(hwnd));
@@ -3341,6 +3854,7 @@ static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
     PostMessageW(hwnd, kPrefetch, 0, 0);
     return TRUE;
 }
+
 
 // ================================================================ Viewer window
 
@@ -3363,30 +3877,26 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return Load(hwnd, v, reinterpret_cast<const wchar_t*>(lp));
 
     case kStep: {
+        if ((uint32_t)(wp >> 1) != v->generation) return 0; // aimed at an earlier file
         v->pending = false;
-        if (!v->session) return 0;
+        if (!v->owns) return 0;
+        const bool jump = (wp & 1) != 0;
         const int dir = lp < 0 ? -1 : 1;
+        if (!v->session) { // video, audio, or mpv has quit
+            Turn(hwnd, v, dir);
+            return 0;
+        }
         const size_t count = v->session->slots.size();
         long long page = (long long)v->page, sub = (long long)v->sub;
 
-        if (wp) { // Home or End
+        if (jump) { // Home or End
             page = dir < 0 ? 0 : (long long)count - 1;
             sub = dir < 0 ? 0 : kLastPage;
         } else if (v->inner && v->inner->pdf &&
                    (dir < 0 ? v->sub > 0 : v->sub + 1 < v->inner->slots.size())) {
             sub += dir; // within an embedded PDF
         } else if (dir < 0 ? v->page == 0 : v->page + 1 >= count) {
-            // Past either end: ask Opus for the neighbouring file, once.
-            if (Turning(dir)) return 0;
-            t_gate.turning = dir;
-            t_gate.turnStart = GetTickCount();
-            v->wheel = 0;
-            // Opus may load the file or destroy this window during the call,
-            // so v must not be used afterwards.
-            const UINT_PTR action = dir < 0 ? DVIEWERACTION_PREV : DVIEWERACTION_NEXT;
-            NMHDR nmh = { hwnd, action, static_cast<UINT>(DVPN_BUTTONACTION) };
-            SendMessageW(GetParent(hwnd), WM_NOTIFY, nmh.idFrom,
-                         reinterpret_cast<LPARAM>(&nmh));
+            Turn(hwnd, v, dir); // past either end
             return 0;
         } else {
             page += dir;
@@ -3405,6 +3915,10 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         Reap(v);
         return 0;
 
+    case kMpvEvent:
+        try { HandleMpvEvents(hwnd, v); } catch (...) {}
+        return 0;
+
     case kLayersReady: {
         if (!v->session || !Doc(v)->psd) return 0;
         std::shared_ptr<Picture> picture = Doc(v)->Latest();
@@ -3421,7 +3935,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         VIEWERPLUGINFILEINFOW* info = reinterpret_cast<VIEWERPLUGINFILEINFOW*>(lp);
         if (!info || !v->size.cx) return FALSE;
         info->dwFlags |= DVPFIF_CanReturnViewer;
-        info->wMajorType = DVPMajorType_Image;
+        info->wMajorType = DVPMajorType_Image; // media too: no movie-host mode in Opus
         info->wMinorType = 0;
         info->szImageSize = v->size;
         info->iNumBits = 24;
@@ -3450,7 +3964,10 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case DVPLUGINMSG_CLEAR:
     case DVPLUGINMSG_CLEARFORDELETE:
         Clear(hwnd, v);
+        // A CLEAR sent as part of our own turn leaves that turn in place.
+        if (!t_input.calling) ReleaseTurn(v);
         if (msg == DVPLUGINMSG_CLEARFORDELETE) { // release every file
+            CloseMpv(v);
             v->cache.clear();
             v->retired.clear();
         }
@@ -3458,17 +3975,22 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return TRUE;
 
     case DVPLUGINMSG_MOUSEWHEEL:
-        return HandleWheel(hwnd, v, wp) ? TRUE : FALSE;
+        return HandleWheel(hwnd, v, wp, kByHost) ? TRUE : FALSE;
 
     case WM_MOUSEWHEEL:
-        if (HandleWheel(hwnd, v, wp)) return 0;
+        if (HandleWheel(hwnd, v, wp, kByWindow)) return 0;
         break;
 
     case WM_LBUTTONDOWN: {
         SetFocus(hwnd);
         GetCursorPos(&v->last);
         const POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
-        if (PtInRect(&v->panel, p)) { // a click or the start of a drag
+        if (v->media) { // for mpv's on-screen controller
+            v->mpvButton = true;
+            SetCapture(hwnd);
+            MpvMouse(v, lp);
+            MpvCommand(v, { "keydown", "MBTN_LEFT" });
+        } else if (PtInRect(&v->panel, p)) { // a click or the start of a drag
             v->pressing = true;
             v->dragged = false;
             v->press = p;
@@ -3481,6 +4003,12 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_LBUTTONUP:
+        if (v->mpvButton) {
+            v->mpvButton = false;
+            ReleaseCapture();
+            MpvCommand(v, { "keyup", "MBTN_LEFT" });
+            return 0;
+        }
         if (v->pressing) {
             const bool click = !v->dragged;
             v->pressing = false; // before ReleaseCapture, which sends a message
@@ -3493,6 +4021,10 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_CAPTURECHANGED:
+        if (v->mpvButton) {
+            v->mpvButton = false;
+            MpvCommand(v, { "keyup", "MBTN_LEFT" });
+        }
         v->pressing = false;
         if (v->zooming) EndZoom(hwnd, v);
         return 0;
@@ -3511,7 +4043,11 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         GetCursorPos(&now);
         if (now.x == v->last.x && now.y == v->last.y) return 0;
         v->last = now;
-        if (v->zooming) {
+        if (v->media) {
+            TRACKMOUSEEVENT track = { sizeof(track), TME_LEAVE, hwnd, 0 };
+            TrackMouseEvent(&track);
+            MpvMouse(v, lp);
+        } else if (v->zooming) {
             UpdateZoom(v);
         } else {
             ShowPanel(hwnd, v);
@@ -3519,6 +4055,10 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     }
+
+    case WM_MOUSELEAVE:
+        if (v->media) MpvCommand(v, { "keypress", "MOUSE_LEAVE" });
+        return 0;
 
     case WM_GETDLGCODE:
         return DLGC_WANTARROWS;
@@ -3547,6 +4087,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (v->session) v->session->SetBox(box);
         if (v->inner) v->inner->SetBox(box);
         for (const auto& s : v->cache) s->SetBox(box);
+        LayoutHost(hwnd, v);
         LockView(hwnd, v);
         UpdateZoom(v);
         Redraw(hwnd);
@@ -3564,6 +4105,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (v->keys) UnhookWindowsHookEx(v->keys);
         v->keys = nullptr;
         Clear(hwnd, v);
+        CloseMpv(v); // while the host window still exists
         v->cache.clear();
         v->retired.clear(); // waits for the threads before the DLL can unload
         return 0;
@@ -3575,6 +4117,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
+
 
 // ================================================================ Plugin exports
 
@@ -3591,7 +4134,9 @@ PLUGIN_EXPORT BOOL DVP_IdentifyW(LPVIEWERPLUGININFOW info)
     info->dwVersionHigh = MAKELONG(0, 1);
     info->dwVersionLow = 0;
     Copy(info->lpszHandleExts, info->cchHandleExtsMax,
-         L".zip;.pdf;.psd;.psb;.jpg;.jpeg;.jpe;.jfif;.png;.webp;.jxl;.gif");
+         L".zip;.pdf;.psd;.psb;.jpg;.jpeg;.jpe;.jfif;.png;.webp;.jxl;.gif;"
+         L".mp4;.m4v;.mkv;.webm;.avi;.mov;.wmv;.flv;.ts;.m2ts;.mts;.mpg;.mpeg;.vob;"
+         L".ogv;.3gp;.mp3;.m4a;.aac;.flac;.wav;.ogg;.opus;.wma");
     Copy(info->lpszName, info->cchNameMax, L"Viewer");
     info->uiMajorFileType = DVPMajorType_Image;
     info->idPlugin = kPluginGuid;
@@ -3604,7 +4149,11 @@ PLUGIN_EXPORT BOOL DVP_IdentifyFileW(HWND hwnd, LPWSTR name, LPVIEWERPLUGINFILEI
     if (!name || !info) return FALSE;
     SIZE size = {};
     try {
-        if (IsZip(name)) {
+        if (IsMedia(name)) {
+            if (!GetMpv().ok || GetFileAttributesW(name) == INVALID_FILE_ATTRIBUTES)
+                return FALSE;
+            size = IsAudio(name) ? kAudioSize : kVideoSize;
+        } else if (IsZip(name)) {
             Archive archive;
             if (!archive.Open(name)) return FALSE;
             if (!ProbeDimensions(archive, ScreenSize(hwnd), size)) size = {};
@@ -3625,7 +4174,7 @@ PLUGIN_EXPORT BOOL DVP_IdentifyFileW(HWND hwnd, LPWSTR name, LPVIEWERPLUGINFILEI
         return FALSE;
     }
     info->dwFlags |= DVPFIF_CanReturnViewer;
-    info->wMajorType = DVPMajorType_Image;
+    info->wMajorType = DVPMajorType_Image; // media too: no movie-host mode in Opus
     info->wMinorType = 0;
     info->szImageSize = size;
     info->iNumBits = size.cx ? 24 : 0;
@@ -3646,7 +4195,7 @@ PLUGIN_EXPORT HWND DVP_CreateViewer(HWND parent, LPRECT rc, DWORD flags)
     RegisterClassW(&wc);
 
     const DWORD exStyle = (flags & DVPCVF_Border) ? WS_EX_CLIENTEDGE : 0;
-    return CreateWindowExW(exStyle, kClass, L"", WS_CHILD | WS_VISIBLE,
+    return CreateWindowExW(exStyle, kClass, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
                            rc->left, rc->top, Width(*rc), Height(*rc),
                            parent, nullptr, g_module, nullptr);
 }
