@@ -52,6 +52,7 @@ static const UINT kCounterMs = 100; // page index, layers panel and media bar id
 static const UINT kToastMs = 100; // centered status text
 static const int kButtonGap = 1; // pixels between media bar buttons
 static const int kVolumeStep = 1; // percent per press of -, =, Ctrl+Up or Ctrl+Down
+static const int kSnapDivisor = 100; // gaps up to 1/100 of the screen are closed
 static const double kSeekStep = 5.0; // seconds
 static const DWORD kTurnTimeoutMs = 1000; // longest wait for Opus to load the next file
 static const DWORD kMediaWaitMs = 1500; // longest wait for the first video frame
@@ -463,16 +464,25 @@ static void FlattenAlpha(Image& img)
 // ================================================================ Scaling math
 
 // The size an image is shown at inside a box: its own size if it already fits,
-// otherwise shrunk until it does, keeping its shape. Never enlarged.
+// otherwise shrunk until it does, keeping its shape. When one side fills the box and
+// the other misses it only slightly, the sliver is closed so no margin remains.
 // Used for both pre-scaling and drawing, so the two always match exactly.
 static SIZE FitSize(SIZE img, SIZE box)
 {
     if (img.cx <= 0 || img.cy <= 0) return {};
-    if (img.cx <= box.cx && img.cy <= box.cy) return img;
-    const long long iw = img.cx, ih = img.cy, bw = box.cx, bh = box.cy;
-    if (iw * bh >= ih * bw)
-        return { (LONG)bw, std::max(1L, (LONG)((ih * bw + iw / 2) / iw)) };
-    return { std::max(1L, (LONG)((iw * bh + ih / 2) / ih)), (LONG)bh };
+    SIZE size = img;
+    if (img.cx > box.cx || img.cy > box.cy) {
+        const long long iw = img.cx, ih = img.cy, bw = box.cx, bh = box.cy;
+        if (iw * bh >= ih * bw)
+            size = { (LONG)bw, std::max(1L, (LONG)((ih * bw + iw / 2) / iw)) };
+        else
+            size = { std::max(1L, (LONG)((iw * bh + ih / 2) / ih)), (LONG)bh };
+    }
+    if ((size.cx == box.cx || size.cy == box.cy) &&
+        box.cx - size.cx <= box.cx / kSnapDivisor &&
+        box.cy - size.cy <= box.cy / kSnapDivisor)
+        return box;
+    return size;
 }
 
 // Size at the given scale, rounded, at least 1 x 1.
@@ -667,18 +677,6 @@ static CRITICAL_SECTION& PdfMutex()
     return mutex.cs;
 }
 
-// Pixels per PDF point at 100%: a point is 1/72 inch.
-static double PdfNaturalScale()
-{
-    static const double scale = [] {
-        HDC dc = GetDC(nullptr);
-        const int dpi = dc ? GetDeviceCaps(dc, LOGPIXELSX) : 96;
-        if (dc) ReleaseDC(nullptr, dc);
-        return dpi / 72.0;
-    }();
-    return scale;
-}
-
 // One open PDF, read from a file or from memory. A file is read on demand and may
 // still be renamed or deleted.
 struct PdfDocument {
@@ -759,9 +757,9 @@ struct PdfDocument {
         return pages > 0;
     }
 
-    // Pixel size of a page at 100%, shrunk if needed to fit inside the box. With
-    // 'cover', the page is instead scaled to cover the box (used for zoom detail).
-    // Returns 0 x 0 on failure.
+    // Pixel size of a page scaled to fit inside the box, or with 'cover' to cover it
+    // (used for zoom detail). Pages are vector art, so small ones are enlarged too,
+    // and every page fills the screen whatever its own size. Returns 0 x 0 on failure.
     SIZE PageSize(int index, SIZE box, bool cover, long long maxPixels = kMaxPixels) const
     {
         PdfSizeF points = {};
@@ -772,8 +770,7 @@ struct PdfDocument {
         const double w = points.width, h = points.height;
         if (!(w > 0 && h > 0)) return {};
         const double sx = box.cx / w, sy = box.cy / h;
-        const double wanted = cover ? std::max(sx, sy)
-                                    : std::min({ PdfNaturalScale(), sx, sy });
+        const double wanted = cover ? std::max(sx, sy) : std::min(sx, sy);
         return Scaled(w, h, std::min({ wanted, sqrt(maxPixels / (w * h)) * 0.999,
                                        65535.0 / w, 65535.0 / h }));
     }
@@ -889,7 +886,9 @@ static void Shrink(Picture& pic, SIZE box, const volatile bool& stop)
     pic.fit = Image();
     if (pic.Animated() || pic.video) return; // drawn from the full frames
     const SIZE size = FitSize(pic.source, box);
-    if (size.cx >= pic.full.width || size.cy >= pic.full.height) return;
+    if (size.cx > pic.full.width || size.cy > pic.full.height ||
+        (size.cx == pic.full.width && size.cy == pic.full.height))
+        return;
     if (!Resample(pic.full, size, pic.fit, stop)) pic.fit = Image();
 }
 
@@ -3305,6 +3304,7 @@ struct Viewer {
     RECT panel = {}; // empty while the panel is hidden
     int scroll = 0, rowHeight = 0, iconWidth = 0;
     int leading = 0; // blank space the font leaves above its text
+
     bool pressing = false, dragged = false; // left button went down on the panel
     POINT press = {};
     int pressScroll = 0;
@@ -3557,7 +3557,8 @@ static void LockView(HWND hwnd, Viewer* v)
     const LONG y = (box.cy - s.cy) / 2;
     v->view = { x, y, x + s.cx, y + s.cy };
 
-    if (s.cx != pic.full.width && (s.cx != pic.fit.width || s.cy != pic.fit.height)) {
+    if ((s.cx != pic.full.width || s.cy != pic.full.height) &&
+        (s.cx != pic.fit.width || s.cy != pic.fit.height)) {
         const volatile bool never = false;
         try { Shrink(pic, box, never); } catch (...) { pic.fit = Image(); }
     }
