@@ -3844,8 +3844,8 @@ static std::wstring TimeText(double seconds)
     return text;
 }
 
-// Buttons bottom-left, time bottom-right, seek track between them, all on one
-// shared background. Flush with the edges and exactly as tall as the text.
+// Buttons bottom-left, time and volume bottom-right, seek track between them, all
+// on one shared background. Flush with the edges and exactly as tall as the text.
 static void DrawBar(HDC dc, const RECT& area, Viewer* v)
 {
     SetRectEmpty(&v->bar);
@@ -3855,6 +3855,7 @@ static void DrawBar(HDC dc, const RECT& area, Viewer* v)
     const MediaStatus status = v->media->Status();
     const std::wstring text =
         TimeText(status.position) + L" / " + TimeText(status.duration);
+    const std::wstring volume = std::to_wstring((int)g_volume) + L"%";
     const wchar_t* labels[kActions] =
         { status.paused ? L"RESUME" : L"PAUSE", L"LOOP", L"MUTE" };
     const bool dimmed[kActions] = { false, !g_loop, !g_muted };
@@ -3862,8 +3863,9 @@ static void DrawBar(HDC dc, const RECT& area, Viewer* v)
     const UiText ui(dc);
     int top = ui.tm.tmAscent, bottom = -ui.tm.tmDescent;
     int high = 0, low = 0;
-    // Every possible label is measured, so the height never changes on a toggle.
-    if (InkBounds(dc, text + L"RESUMEPAUSELOOPMUTE", high, low)) {
+    // Every possible label and digit is measured, so the height never changes
+    // on a toggle or a volume change.
+    if (InkBounds(dc, text + L"RESUMEPAUSELOOPMUTE0123456789%", high, low)) {
         top = high;
         bottom = low;
     }
@@ -3885,13 +3887,21 @@ static void DrawBar(HDC dc, const RECT& area, Viewer* v)
         x = v->buttons[i].right + kButtonGap;
     }
 
+    // Volume percentage, flush with the right edge.
     SIZE extent = {};
+    GetTextExtentPoint32W(dc, volume.c_str(), (int)volume.size(), &extent);
+    const LONG volumeLeft = v->bar.right - extent.cx;
+    DrawLabel(dc, { volumeLeft, v->bar.top, v->bar.right, v->bar.bottom }, baseline,
+              volume.c_str(), false);
+
+    // Timestamp, one button gap to the left of the percentage.
     GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &extent);
-    const LONG labelLeft = v->bar.right - extent.cx;
-    DrawLabel(dc, { labelLeft, v->bar.top, v->bar.right, v->bar.bottom }, baseline,
+    const LONG timeRight = volumeLeft - kButtonGap;
+    const LONG timeLeft = timeRight - extent.cx;
+    DrawLabel(dc, { timeLeft, v->bar.top, timeRight, v->bar.bottom }, baseline,
               text.c_str(), false);
 
-    v->track = { x, v->bar.top, labelLeft, v->bar.bottom };
+    v->track = { x, v->bar.top, timeLeft, v->bar.bottom };
     if (Width(v->track) <= 0) {
         SetRectEmpty(&v->track);
         return;
