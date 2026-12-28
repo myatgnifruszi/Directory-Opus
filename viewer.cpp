@@ -72,8 +72,8 @@ static const long long kLastPage = LLONG_MAX; // clamped to the last page
 static const SIZE kAudioSize = { 480, 160 }; // picture size for audio without cover art
 
 static HINSTANCE g_module;
-static const wchar_t kClass[] = L"DOpusImageViewer";
-static const wchar_t kZoomClass[] = L"DOpusImageViewerZoom";
+static const wchar_t kClass[] = L"Viewer";
+static const wchar_t kZoomClass[] = L"ViewerZoom";
 static const UINT kStep = WM_APP + 1; // wParam = jump to an end, lParam = direction
 static const UINT kPrefetch = WM_APP + 2;
 static const UINT kLayersReady = WM_APP + 3; // a PSD has been composited again
