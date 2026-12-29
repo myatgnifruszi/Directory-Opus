@@ -64,7 +64,6 @@ static const size_t kProbeBytes = 64u * 1024; // first read when probing a file
 static const size_t kMaxPacketBytes = 128u * 1024 * 1024; // demuxed data waiting to decode
 static const long long kMaxPixels = 100000000LL; // largest decoded image
 static const long long kMaxZoomPixels = 32000000LL; // largest rendered PDF page
-static const int kMaxTile = 8192; // largest texture side used
 static const long long kLastPage = LLONG_MAX; // clamped to the last page
 static const SIZE kAudioSize = { 480, 160 }; // picture size for audio without cover art
 
@@ -1008,289 +1007,292 @@ struct Picture {
     uint64_t revision = NextRevision();
 };
 
-// ================================================================ SDL2 (codec\SDL2.dll)
+// ================================================================ Direct2D (System32\d2d1.dll)
+// Declared here, so no Direct2D SDK header is needed. Methods are called through
+// their COM vtable slots, whose order is fixed by the Windows ABI.
 
-struct SdlWindow;
-struct SdlRenderer;
-struct SdlTexture;
-struct SdlRect { int x, y, w, h; };
-struct SdlPoint { int x, y; };
-struct SdlRendererInfo {
-    const char* name;
-    uint32_t flags, formatCount, formats[16];
-    int maxWidth, maxHeight;
+struct D2dSizeU { UINT32 width, height; };
+struct D2dRectU { UINT32 left, top, right, bottom; };
+struct D2dRectF { float left, top, right, bottom; };
+struct D2dColorF { float r, g, b, a; };
+struct D2dMatrix { float m11, m12, m21, m22, dx, dy; };
+struct D2dPixelFormat { UINT32 format, alphaMode; };
+struct D2dTargetProps {
+    UINT32 type;
+    D2dPixelFormat pixelFormat;
+    float dpiX, dpiY;
+    UINT32 usage, minLevel;
 };
-static const uint32_t kSdlInitVideo = 0x20;
-static const uint32_t kSdlAccelerated = 0x02;
-static const uint32_t kSdlArgb8888 = 0x16362004;
-static const int kSdlStatic = 0;
-static const int kSdlStreaming = 1;
-static const int kSdlBlendNone = 0, kSdlBlendAlpha = 1;
-
-struct Sdl {
-    void (__cdecl* setMainReady)();
-    int (__cdecl* setHint)(const char*, const char*);
-    int (__cdecl* init)(uint32_t);
-    void (__cdecl* quit)(uint32_t);
-    void (__cdecl* flushEvents)(uint32_t, uint32_t);
-    SdlWindow* (__cdecl* createWindowFrom)(const void*);
-    void (__cdecl* destroyWindow)(SdlWindow*);
-    SdlRenderer* (__cdecl* createRenderer)(SdlWindow*, int, uint32_t);
-    void (__cdecl* destroyRenderer)(SdlRenderer*);
-    int (__cdecl* rendererInfo)(SdlRenderer*, SdlRendererInfo*);
-    SdlTexture* (__cdecl* createTexture)(SdlRenderer*, uint32_t, int, int, int);
-    void (__cdecl* destroyTexture)(SdlTexture*);
-    int (__cdecl* updateTexture)(SdlTexture*, const SdlRect*, const void*, int);
-    int (__cdecl* textureBlend)(SdlTexture*, int);
-    int (__cdecl* drawColor)(SdlRenderer*, uint8_t, uint8_t, uint8_t, uint8_t);
-    int (__cdecl* clear)(SdlRenderer*);
-    int (__cdecl* copy)(SdlRenderer*, SdlTexture*, const SdlRect*, const SdlRect*);
-    int (__cdecl* copyEx)(SdlRenderer*, SdlTexture*, const SdlRect*, const SdlRect*,
-                          double, const SdlPoint*, int);
-    void (__cdecl* present)(SdlRenderer*);
-    // Optional (SDL 2.0.12+): 0 = nearest, 1 = linear
-    int (__cdecl* setTextureScaleMode)(SdlTexture*, int);
-    bool ok = false;
-
-    Sdl()
-    {
-        HMODULE dll = LoadLocal(L"SDL2.dll");
-        Bind(dll, setMainReady, "SDL_SetMainReady");
-        Bind(dll, setHint, "SDL_SetHint");
-        Bind(dll, init, "SDL_InitSubSystem");
-        Bind(dll, quit, "SDL_QuitSubSystem");
-        Bind(dll, flushEvents, "SDL_FlushEvents");
-        Bind(dll, createWindowFrom, "SDL_CreateWindowFrom");
-        Bind(dll, destroyWindow, "SDL_DestroyWindow");
-        Bind(dll, createRenderer, "SDL_CreateRenderer");
-        Bind(dll, destroyRenderer, "SDL_DestroyRenderer");
-        Bind(dll, rendererInfo, "SDL_GetRendererInfo");
-        Bind(dll, createTexture, "SDL_CreateTexture");
-        Bind(dll, destroyTexture, "SDL_DestroyTexture");
-        Bind(dll, updateTexture, "SDL_UpdateTexture");
-        Bind(dll, textureBlend, "SDL_SetTextureBlendMode");
-        Bind(dll, drawColor, "SDL_SetRenderDrawColor");
-        Bind(dll, clear, "SDL_RenderClear");
-        Bind(dll, copy, "SDL_RenderCopy");
-        Bind(dll, copyEx, "SDL_RenderCopyEx");
-        Bind(dll, present, "SDL_RenderPresent");
-        Bind(dll, setTextureScaleMode, "SDL_SetTextureScaleMode"); // not part of 'ok'
-        ok = setMainReady && setHint && init && quit && flushEvents && createWindowFrom &&
-             destroyWindow && createRenderer && destroyRenderer && rendererInfo &&
-             createTexture && destroyTexture && updateTexture && textureBlend &&
-             drawColor && clear && copy && copyEx && present;
-    }
+struct D2dHwndProps {
+    HWND hwnd;
+    D2dSizeU pixelSize;
+    UINT32 presentOptions;
+};
+struct D2dBitmapProps {
+    D2dPixelFormat pixelFormat;
+    float dpiX, dpiY;
 };
 
-static const Sdl& GetSdl()
+enum D2dSlot {
+    kComRelease = 2,
+    // ID2D1Factory
+    kFactoryCreateHwndTarget = 14,
+    // ID2D1HwndRenderTarget
+    kTargetCreateBitmap = 4,
+    kTargetDrawBitmap = 26,
+    kTargetSetTransform = 30,
+    kTargetSetAntialiasMode = 32,
+    kTargetClear = 47,
+    kTargetBeginDraw = 48,
+    kTargetEndDraw = 49,
+    kTargetGetMaxBitmapSize = 55,
+    kTargetResize = 58,
+    // ID2D1Bitmap
+    kBitmapCopyFromMemory = 10
+};
+
+static const UINT32 kDxgiBgra = 87; // DXGI_FORMAT_B8G8R8A8_UNORM
+static const UINT32 kD2dPremultiplied = 1, kD2dIgnoreAlpha = 3;
+static const UINT32 kD2dNearest = 0, kD2dLinear = 1;
+static const UINT32 kD2dAliased = 1; // primitive edges only; no seams between tiles
+static const UINT32 kD2dPresentImmediately = 2;
+static const HRESULT kD2dRecreateTarget = (HRESULT)0x8899000CL;
+
+template <class R, class... A>
+static R ComCall(void* object, int slot, A... args)
 {
-    static Sdl sdl;
-    return sdl;
+    typedef R (__stdcall* Fn)(void*, A...);
+    void** table = *static_cast<void***>(object);
+    return reinterpret_cast<Fn>(table[slot])(object, args...);
 }
 
-// SDL's global state is shared by every viewer thread, so calls are serialized.
-static CRITICAL_SECTION& SdlMutex()
+struct D2dRelease {
+    void operator()(void* object) const { ComCall<ULONG>(object, kComRelease); }
+};
+typedef std::unique_ptr<void, D2dRelease> D2dPtr;
+
+// A single-threaded factory. Each viewer window owns one, because Opus may run
+// viewer windows on different threads.
+static D2dPtr CreateD2dFactory()
 {
-    static GlobalMutex mutex;
-    return mutex.cs;
+    typedef HRESULT (WINAPI* CreateFn)(int, REFIID, const void*, void**);
+    static const CreateFn create = [] {
+        CreateFn fn;
+        Bind(LoadLibraryExW(L"d2d1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32),
+             fn, "D2D1CreateFactory");
+        return fn;
+    }();
+    static const GUID iid = // ID2D1Factory
+        { 0x06152247, 0x6f50, 0x465a, { 0x92, 0x45, 0x11, 0x8b, 0xfd, 0x3b, 0x60, 0x07 } };
+    void* factory = nullptr;
+    if (!create || FAILED(create(0 /* single threaded */, iid, nullptr, &factory)))
+        factory = nullptr;
+    return D2dPtr(factory);
 }
 
-// Reference counted by SDL: one start and one stop per viewer window.
-static bool SdlStart()
+static D2dPtr CreateD2dBitmap(void* target, int w, int h, UINT32 alphaMode)
 {
-    const Sdl& sdl = GetSdl();
-    if (!sdl.ok) return false;
-    Lock lock(SdlMutex());
-    sdl.setMainReady();
-    sdl.setHint("SDL_VIDEO_ALLOW_SCREENSAVER", "1");
-    if (sdl.init(kSdlInitVideo) != 0) return false;
-    sdl.setHint("SDL_RENDER_SCALE_QUALITY", "1"); // bilinear, on the GPU
-    return true;
+    const D2dSizeU size = { (UINT32)w, (UINT32)h };
+    const D2dBitmapProps props = { { kDxgiBgra, alphaMode }, 96.0f, 96.0f };
+    void* bitmap = nullptr;
+    if (FAILED(ComCall<HRESULT>(target, kTargetCreateBitmap, size, (const void*)nullptr,
+                                (UINT32)0, &props, &bitmap)))
+        bitmap = nullptr;
+    return D2dPtr(bitmap);
 }
 
-static void SdlStop()
-{
-    Lock lock(SdlMutex());
-    GetSdl().quit(kSdlInitVideo);
-}
-
-// An image on the GPU. Images larger than the texture limit are split into tiles.
-struct ImageTexture {
+// An image on the GPU. Images larger than the bitmap limit are split into tiles.
+struct D2dImage {
     struct Tile {
-        SdlTexture* texture;
-        SdlRect area;
+        D2dPtr bitmap;
+        D2dRectU area;
     };
     std::vector<Tile> tiles;
     int width = 0, height = 0;
     uint64_t revision = 0;
-    int access = 0;
-
-    ImageTexture() = default;
-    ImageTexture(const ImageTexture&) = delete;
-    ImageTexture& operator=(const ImageTexture&) = delete;
-    ~ImageTexture() { Reset(); }
 
     void Reset()
     {
-        if (!tiles.empty()) {
-            Lock lock(SdlMutex());
-            for (const Tile& t : tiles) GetSdl().destroyTexture(t.texture);
-            tiles.clear();
-        }
+        tiles.clear();
         width = height = 0;
         revision = 0;
     }
 
-    // Call with SdlMutex held.
-    bool Upload(SdlRenderer* renderer, int limit, const Picture& pic)
+    bool Upload(void* target, int limit, const Picture& pic)
     {
-        const Sdl& sdl = GetSdl();
-        const Image& img = pic.full;
         if (pic.revision == revision) return true;
-        const int wantedAccess = pic.anim || pic.video ? kSdlStreaming : kSdlStatic;
-        if (img.width != width || img.height != height || wantedAccess != access) {
+        const Image& img = pic.full;
+        if (img.width <= 0 || img.height <= 0 || limit <= 0) return false;
+        if (img.width != width || img.height != height) {
             Reset();
-            access = wantedAccess;
-            tiles.reserve((size_t)((img.width + limit - 1) / limit) *
-                          (size_t)((img.height + limit - 1) / limit));
             for (int y = 0; y < img.height; y += limit) {
                 for (int x = 0; x < img.width; x += limit) {
-                    const SdlRect area = { x, y, std::min(limit, img.width - x),
-                                           std::min(limit, img.height - y) };
-                    sdl.setHint("SDL_RENDER_SCALE_QUALITY", "1"); // bilinear
-                    SdlTexture* texture = sdl.createTexture(
-                        renderer, kSdlArgb8888, access, area.w, area.h);
-                    if (!texture) {
+                    const int w = std::min(limit, img.width - x);
+                    const int h = std::min(limit, img.height - y);
+                    // Alpha is ignored: media pixels are always shown opaque.
+                    D2dPtr bitmap = CreateD2dBitmap(target, w, h, kD2dIgnoreAlpha);
+                    if (!bitmap) {
                         Reset();
                         return false;
                     }
-                    if (sdl.setTextureScaleMode) sdl.setTextureScaleMode(texture, 1);
-                    sdl.textureBlend(texture, kSdlBlendNone);
-                    tiles.push_back({ texture, area });
+                    const D2dRectU area = { (UINT32)x, (UINT32)y,
+                                            (UINT32)(x + w), (UINT32)(y + h) };
+                    tiles.push_back({ std::move(bitmap), area });
                 }
             }
             width = img.width;
             height = img.height;
         }
-        for (const Tile& t : tiles)
-            sdl.updateTexture(t.texture, nullptr,
-                              &img.pixels[((size_t)t.area.y * img.width + t.area.x) * 4],
-                              img.width * 4);
+        for (const Tile& t : tiles) {
+            const void* pixels =
+                &img.pixels[((size_t)t.area.top * img.width + t.area.left) * 4];
+            if (FAILED(ComCall<HRESULT>(t.bitmap.get(), kBitmapCopyFromMemory,
+                                        (const D2dRectU*)nullptr, pixels,
+                                        (UINT32)(img.width * 4))))
+                return false;
+        }
         revision = pic.revision;
         return true;
     }
 
-    // Draws into 'dst' (the box after rotation). Call with SdlMutex held.
-    void Draw(SdlRenderer* renderer, const RECT& dst, int rotation) const
+    // Draws into 'dst' (the box after rotation). Call between Begin and End.
+    void Draw(void* target, const RECT& dst, int rotation) const
     {
-        const Sdl& sdl = GetSdl();
-        RECT flat = dst; // the box before rotation
-        if (rotation == 90 || rotation == 270) {
-            const LONG w = Width(dst), h = Height(dst);
-            flat.left = dst.left + (w - h) / 2;
-            flat.top = dst.top + (h - w) / 2;
-            flat.right = flat.left + h;
-            flat.bottom = flat.top + w;
-        }
+        const float cx = (dst.left + dst.right) * 0.5f;
+        const float cy = (dst.top + dst.bottom) * 0.5f;
+        float w = (float)Width(dst), h = (float)Height(dst); // before rotation
+        if (rotation == 90 || rotation == 270) std::swap(w, h);
+        const float left = cx - w * 0.5f, top = cy - h * 0.5f;
+
+        const float c = rotation == 0 ? 1.0f : rotation == 180 ? -1.0f : 0.0f;
+        const float s = rotation == 90 ? 1.0f : rotation == 270 ? -1.0f : 0.0f;
+        const D2dMatrix turn = { c, s, -s, c,
+                                 cx - c * cx + s * cy, cy - s * cx - c * cy };
+        ComCall<void>(target, kTargetSetTransform, &turn);
         for (const Tile& t : tiles) {
-            const int x0 = flat.left + MulDiv(t.area.x, Width(flat), width);
-            const int y0 = flat.top + MulDiv(t.area.y, Height(flat), height);
-            const int x1 = flat.left + MulDiv(t.area.x + t.area.w, Width(flat), width);
-            const int y1 = flat.top + MulDiv(t.area.y + t.area.h, Height(flat), height);
-            const SdlRect to = { x0, y0, x1 - x0, y1 - y0 };
-            if (!rotation) {
-                sdl.copy(renderer, t.texture, nullptr, &to);
-            } else {
-                const SdlPoint center = { (int)(flat.left + flat.right) / 2 - x0,
-                                          (int)(flat.top + flat.bottom) / 2 - y0 };
-                sdl.copyEx(renderer, t.texture, nullptr, &to, rotation, &center, 0);
-            }
+            const D2dRectF to = { left + t.area.left * w / width,
+                                  top + t.area.top * h / height,
+                                  left + t.area.right * w / width,
+                                  top + t.area.bottom * h / height };
+            ComCall<void>(target, kTargetDrawBitmap, t.bitmap.get(), &to, 1.0f,
+                          kD2dLinear, (const D2dRectF*)nullptr);
         }
+        const D2dMatrix identity = { 1, 0, 0, 1, 0, 0 };
+        ComCall<void>(target, kTargetSetTransform, &identity);
     }
 };
 
-// An accelerated renderer attached to one of our windows.
-struct Surface {
+// A render target attached to one of our windows.
+struct D2dSurface {
     HWND window = nullptr;
-    SdlWindow* handle = nullptr;
-    SdlRenderer* renderer = nullptr;
+    D2dPtr target;
     SIZE size = {};
     int limit = 4096;
-    ImageTexture frame;
-    SdlTexture* ui = nullptr;
+    D2dImage frame;
+    D2dPtr ui;
     SIZE uiSize = {};
-
-    Surface() = default;
-    Surface(const Surface&) = delete;
-    Surface& operator=(const Surface&) = delete;
-    ~Surface() { Reset(); }
 
     void DropUi()
     {
-        if (ui) {
-            Lock lock(SdlMutex());
-            GetSdl().destroyTexture(ui);
-            ui = nullptr;
-        }
+        ui.reset();
         uiSize = {};
     }
 
     void Reset()
     {
-        if (!handle) return;
-        const Sdl& sdl = GetSdl();
-        Lock lock(SdlMutex());
         frame.Reset();
         DropUi();
-        if (renderer) sdl.destroyRenderer(renderer);
-        renderer = nullptr;
-        // Some SDL versions hide a foreign window when releasing it.
-        const bool visible = (GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE) != 0;
-        sdl.destroyWindow(handle);
-        handle = nullptr;
-        if (visible && !(GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE))
-            ShowWindow(window, SW_SHOWNA);
-        sdl.flushEvents(0, 0xFFFF);
+        target.reset();
+        window = nullptr;
         size = {};
     }
 
-    // Creates the renderer, or recreates it after the window changed size.
-    bool Prepare(HWND hwnd, bool& created)
+    // Creates the target, or resizes it after the window changed size.
+    // 'changed' is set when the whole window content has to be rebuilt.
+    bool Prepare(void* factory, HWND hwnd, bool& changed)
     {
-        created = false;
+        changed = false;
         RECT rc = {};
         GetClientRect(hwnd, &rc);
         if (IsRectEmpty(&rc)) return false;
-        if (renderer && window == hwnd && size.cx == rc.right && size.cy == rc.bottom)
-            return true;
-        Reset();
-        const Sdl& sdl = GetSdl();
-        Lock lock(SdlMutex());
-        window = hwnd;
-        const LONG_PTR proc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
-        handle = sdl.createWindowFrom(hwnd);
-        if (!handle) return false;
-        // Direct3D only: other drivers would try to recreate the foreign window.
-        for (const char* driver : { "direct3d11", "direct3d" }) {
-            sdl.setHint("SDL_RENDER_DRIVER", driver);
-            renderer = sdl.createRenderer(handle, -1, kSdlAccelerated);
-            if (renderer) break;
-        }
-        // SDL subclassed the window. Our procedure takes it back, so SDL never touches
-        // input or focus; size changes are handled by recreating the renderer.
-        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc);
-        sdl.flushEvents(0, 0xFFFF);
-        if (!renderer) {
+        const D2dSizeU wanted = { (UINT32)rc.right, (UINT32)rc.bottom };
+
+        if (target && window != hwnd) Reset();
+        if (target) {
+            if (size.cx == rc.right && size.cy == rc.bottom) return true;
+            if (SUCCEEDED(ComCall<HRESULT>(target.get(), kTargetResize, &wanted))) {
+                size = { rc.right, rc.bottom };
+                changed = true;
+                return true;
+            }
             Reset();
-            return false;
         }
-        SdlRendererInfo info = {};
-        limit = 4096;
-        if (sdl.rendererInfo(renderer, &info) == 0 && info.maxWidth > 0 && info.maxHeight > 0)
-            limit = std::min({ info.maxWidth, info.maxHeight, kMaxTile });
+
+        // 96 DPI, so that one unit is one pixel.
+        const D2dTargetProps props =
+            { 0, { kDxgiBgra, kD2dPremultiplied }, 96.0f, 96.0f, 0, 0 };
+        const D2dHwndProps hwndProps = { hwnd, wanted, kD2dPresentImmediately };
+        void* created = nullptr;
+        if (FAILED(ComCall<HRESULT>(factory, kFactoryCreateHwndTarget,
+                                    &props, &hwndProps, &created)) || !created)
+            return false;
+        target.reset(created);
+        window = hwnd;
+        const UINT32 most = ComCall<UINT32>(target.get(), kTargetGetMaxBitmapSize);
+        limit = most ? (int)std::min<UINT32>(most, 65536) : 4096;
         size = { rc.right, rc.bottom };
-        created = true;
+        changed = true;
         return true;
+    }
+
+    void Begin()
+    {
+        const D2dMatrix identity = { 1, 0, 0, 1, 0, 0 };
+        const D2dColorF black = { 0, 0, 0, 1 };
+        ComCall<void>(target.get(), kTargetBeginDraw);
+        ComCall<void>(target.get(), kTargetSetAntialiasMode, kD2dAliased);
+        ComCall<void>(target.get(), kTargetSetTransform, &identity);
+        ComCall<void>(target.get(), kTargetClear, &black);
+    }
+
+    // Presents. On failure everything is released and false is returned.
+    bool End()
+    {
+        const HRESULT result = ComCall<HRESULT>(target.get(), kTargetEndDraw,
+                                                (UINT64*)nullptr, (UINT64*)nullptr);
+        if (SUCCEEDED(result)) return true;
+        const HWND hwnd = window;
+        Reset();
+        if (result == kD2dRecreateTarget) InvalidateRect(hwnd, nullptr, FALSE);
+        return false;
+    }
+
+    // Uploads the changed part of the premultiplied overlay.
+    void UploadUi(const BYTE* bits, SIZE full, RECT changed)
+    {
+        if (!target) return;
+        if (!ui || uiSize.cx != full.cx || uiSize.cy != full.cy) {
+            DropUi();
+            ui = CreateD2dBitmap(target.get(), full.cx, full.cy, kD2dPremultiplied);
+            if (!ui) return;
+            uiSize = full;
+            changed = { 0, 0, full.cx, full.cy };
+        }
+        if (IsRectEmpty(&changed)) return;
+        const D2dRectU to = { (UINT32)changed.left, (UINT32)changed.top,
+                              (UINT32)changed.right, (UINT32)changed.bottom };
+        const void* from =
+            bits + ((size_t)changed.top * full.cx + changed.left) * 4;
+        if (FAILED(ComCall<HRESULT>(ui.get(), kBitmapCopyFromMemory, &to, from,
+                                    (UINT32)(full.cx * 4))))
+            DropUi();
+    }
+
+    void DrawUi() // 1:1
+    {
+        const D2dRectF to = { 0, 0, (float)uiSize.cx, (float)uiSize.cy };
+        ComCall<void>(target.get(), kTargetDrawBitmap, ui.get(), &to, 1.0f,
+                      kD2dNearest, (const D2dRectF*)nullptr);
     }
 };
 
@@ -3331,9 +3333,9 @@ struct Viewer {
     HHOOK closing = nullptr; // sees the frame being closed or hidden
 
     // Rendering
-    bool sdl = false; // this window holds an SDL reference
+    D2dPtr factory; // used by this window's thread only
     bool rendering = false; // guards against re-entry from window messages
-    Surface main, overlay; // viewer window and zoom window
+    D2dSurface main, overlay; // viewer window and zoom window
     HDC uiDc = nullptr; // offscreen UI bitmap, present only while UI is visible
     HBITMAP uiDib = nullptr;
     HGDIOBJ uiOld = nullptr;
@@ -3614,7 +3616,7 @@ static void LockView(HWND hwnd, Viewer* v)
 }
 
 // ================================================================ UI overlays
-// GDI only rasterizes text into an offscreen bitmap; SDL draws it on screen.
+// GDI only rasterizes text into an offscreen bitmap; Direct2D draws it on screen.
 
 // The system message font, shared by all overlays.
 struct UiText {
@@ -3959,31 +3961,14 @@ static void UpdateOverlay(HWND hwnd, Viewer* v)
                 if (p[3]) continue;
                 const unsigned level = std::max({ p[0], p[1], p[2] });
                 const unsigned alpha = std::min(255u, 128u + (level + 1) / 2);
-                p[0] = p[1] = p[2] = (BYTE)std::min(255u, level * 255 / alpha);
+                p[0] = p[1] = p[2] = (BYTE)level; // premultiplied
                 p[3] = (BYTE)alpha;
             }
         }
         UnionRect(&changed, &changed, &r);
     }
 
-    const Sdl& sdl = GetSdl();
-    Lock lock(SdlMutex());
-    Surface& s = v->main;
-    if (!s.ui || s.uiSize.cx != size.cx || s.uiSize.cy != size.cy) {
-        s.DropUi();
-        sdl.setHint("SDL_RENDER_SCALE_QUALITY", "0"); // drawn 1:1
-        s.ui = sdl.createTexture(s.renderer, kSdlArgb8888, kSdlStreaming, size.cx, size.cy);
-        if (!s.ui) return;
-        if (sdl.setTextureScaleMode) sdl.setTextureScaleMode(s.ui, 0);
-        s.uiSize = size;
-        sdl.textureBlend(s.ui, kSdlBlendAlpha);
-        changed = all;
-    }
-    if (!IsRectEmpty(&changed)) {
-        const SdlRect r = { changed.left, changed.top, Width(changed), Height(changed) };
-        sdl.updateTexture(s.ui, &r,
-                          v->uiBits + ((size_t)r.y * size.cx + r.x) * 4, size.cx * 4);
-    }
+    v->main.UploadUi(v->uiBits, size, changed);
 }
 
 // ================================================================ Rendering
@@ -3991,23 +3976,20 @@ static void UpdateOverlay(HWND hwnd, Viewer* v)
 // Draws the viewer window: the media, then the UI texture.
 static void Render(HWND hwnd, Viewer* v)
 {
-    if (!v->sdl || v->rendering) return;
+    if (!v->factory || v->rendering) return;
     const bool picture = v->shown && !IsRectEmpty(&v->view);
     if (!picture && v->message.empty()) return; // nothing is painted behind the media
     v->rendering = true;
-    bool created = false;
-    if (v->main.Prepare(hwnd, created)) {
-        if (created) v->uiDirty = true;
+    bool changed = false;
+    D2dSurface& s = v->main;
+    if (s.Prepare(v->factory.get(), hwnd, changed)) {
+        if (changed) v->uiDirty = true;
         if (v->uiDirty) UpdateOverlay(hwnd, v);
-        const Sdl& sdl = GetSdl();
-        Lock lock(SdlMutex());
-        sdl.drawColor(v->main.renderer, 0, 0, 0, 255);
-        sdl.clear(v->main.renderer);
-        if (picture && v->main.frame.Upload(v->main.renderer, v->main.limit, *v->shown))
-            v->main.frame.Draw(v->main.renderer, v->view, v->shown->rotation);
-        if (v->main.ui && !v->boxes.empty())
-            sdl.copy(v->main.renderer, v->main.ui, nullptr, nullptr);
-        sdl.present(v->main.renderer);
+        s.Begin();
+        if (picture && s.frame.Upload(s.target.get(), s.limit, *v->shown))
+            s.frame.Draw(s.target.get(), v->view, v->shown->rotation);
+        if (s.ui && !v->boxes.empty()) s.DrawUi();
+        if (!s.End()) v->uiDirty = true;
     }
     v->rendering = false;
 }
@@ -4015,25 +3997,23 @@ static void Render(HWND hwnd, Viewer* v)
 // Draws the zoom overlay. The pixels are scaled by the GPU.
 static void RenderZoom(HWND zoom, Viewer* v)
 {
-    if (!v->sdl || !v->zooming || !v->shown) return;
+    if (!v->factory || !v->zooming || !v->shown) return;
     RECT screen;
     GetClientRect(zoom, &screen);
-    bool created = false;
-    if (IsRectEmpty(&screen) || !v->overlay.Prepare(zoom, created)) return;
+    bool changed = false;
+    D2dSurface& surface = v->overlay;
+    if (IsRectEmpty(&screen) || !surface.Prepare(v->factory.get(), zoom, changed)) return;
     const SIZE source = v->shown->source;
     if (source.cx <= 0 || source.cy <= 0) return;
     const SIZE s = Scaled(source.cx, source.cy,
                           std::max((double)Width(screen) / source.cx,
                                    (double)Height(screen) / source.cy));
-    const Sdl& sdl = GetSdl();
-    Lock lock(SdlMutex());
-    sdl.drawColor(v->overlay.renderer, 0, 0, 0, 255);
-    sdl.clear(v->overlay.renderer);
-    if (v->overlay.frame.Upload(v->overlay.renderer, v->overlay.limit, *v->shown))
-        v->overlay.frame.Draw(v->overlay.renderer,
-                              { v->panX, v->panY, v->panX + s.cx, v->panY + s.cy },
-                              v->shown->rotation);
-    sdl.present(v->overlay.renderer);
+    surface.Begin();
+    if (surface.frame.Upload(surface.target.get(), surface.limit, *v->shown))
+        surface.frame.Draw(surface.target.get(),
+                           { v->panX, v->panY, v->panX + s.cx, v->panY + s.cy },
+                           v->shown->rotation);
+    surface.End();
 }
 
 // ================================================================ Fullscreen zoom
@@ -4726,7 +4706,7 @@ static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
 
 // ================================================================ Viewer window
 
-// Fits everything again after the window size changed. The renderer is recreated
+// Fits everything again after the window size changed. The render target is resized
 // by the next paint if needed.
 static void Relayout(HWND hwnd, Viewer* v)
 {
@@ -4804,14 +4784,14 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case WM_CREATE:
         GetCursorPos(&v->last);
-        v->sdl = SdlStart();
+        v->factory = CreateD2dFactory();
         v->keys = SetWindowsHookExW(WH_GETMESSAGE, KeyHook, nullptr, GetCurrentThreadId());
         v->closing = SetWindowsHookExW(WH_CALLWNDPROC, CloseHook, nullptr,
                                        GetCurrentThreadId());
         return 0;
 
     case DVPLUGINMSG_LOADW:
-        if (!v->sdl) return FALSE; // no SDL2.dll: let Opus use its own viewer
+        if (!v->factory) return FALSE; // no Direct2D: let Opus use its own viewer
         return Load(hwnd, v, reinterpret_cast<const wchar_t*>(lp));
 
     case kStep: {
@@ -5061,10 +5041,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         v->retiredMedia.clear();
         v->overlay.Reset();
         v->main.Reset();
-        if (v->sdl) {
-            v->sdl = false;
-            SdlStop();
-        }
+        v->factory.reset();
         return 0;
 
     case WM_NCDESTROY:
