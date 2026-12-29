@@ -1567,6 +1567,38 @@ static void BlendOnto(Image& dst, const Image& src, int left, int top, uint32_t 
     }
 }
 
+// Largest PSD canvas, layer or mask that is decoded. Anything above kMaxPixels is
+// shown downscaled; up to 4 x kMaxPixels the scale stays at 0.5 or more.
+static const long long kMaxPsdCanvasPixels = 4 * kMaxPixels;
+
+static bool PsdSizeAllowed(long long w, long long h)
+{
+    return w > 0 && h > 0 && w <= 65535 && h <= 65535 && w * h <= kMaxPsdCanvasPixels;
+}
+
+// The two canvas pixels around an output pixel center, kept inside [lo, hi), and
+// the weight (0..256) of the second one.
+struct PsdTap {
+    int a, b;
+    unsigned t;
+};
+
+static PsdTap TapAt(int at, double step, int lo, int hi)
+{
+    const double f = (at + 0.5) * step - 0.5;
+    const int i = (int)floor(f);
+    return { std::clamp(i, lo, hi - 1), std::clamp(i + 1, lo, hi - 1),
+             (unsigned)((f - i) * 256 + 0.5) };
+}
+
+static unsigned Bilinear(unsigned p00, unsigned p01, unsigned p10, unsigned p11,
+                         unsigned tx, unsigned ty)
+{
+    const unsigned top = p00 * (256 - tx) + p01 * tx;
+    const unsigned bottom = p10 * (256 - tx) + p11 * tx;
+    return (top * (256 - ty) + bottom * ty + 32768) >> 16;
+}
+
 struct PsdMask {
     RECT rc = {};
     unsigned outside = 0, density = 255;
@@ -1619,6 +1651,7 @@ struct PsdDocument {
     // Reads the file, unless 'data' was already filled from an archive.
     bool Load(const wchar_t* path, SIZE screen)
     {
+        (void)screen; // full resolution is kept for GPU scaling and zoom
         const PsdApi& api = GetPsd();
         if (!api.ok) return false;
         if (!data) {
@@ -1629,14 +1662,18 @@ struct PsdDocument {
         if (data->empty() || data->size() > kMaxPsdBytes) return false;
         handle = api.open(data->data(), data->size());
         PsdInfo info = {};
-        if (!handle || !api.info(handle, &info) || !SizeAllowed(info.width, info.height))
+        if (!handle || !api.info(handle, &info) ||
+            !PsdSizeAllowed(info.width, info.height))
             return false;
         width = (int)info.width;
         height = (int)info.height;
         merged = info.hasMerged != 0;
-        scale = std::min(1.0, std::max((double)screen.cx / width,
-                                       (double)screen.cy / height));
-        out = Scaled(width, height, scale);
+        scale = std::min(1.0, sqrt((double)kMaxPixels / ((double)width * height)));
+        out = (scale >= 1.0) ? SIZE{ width, height } : Scaled(width, height, scale);
+        while ((long long)out.cx * out.cy > kMaxPixels) { // rounding went over
+            scale *= 0.9999;
+            out = Scaled(width, height, scale);
+        }
 
         layers.resize(info.layerCount);
         children.resize((size_t)info.layerCount + 1);
@@ -1691,7 +1728,7 @@ struct PsdDocument {
         const long long w = (long long)rc.right - rc.left, h = (long long)rc.bottom - rc.top;
         if (w > 0 && h > 0) {
             size_t need = 0;
-            if (!SizeAllowed(w, h) || !GetPsd().layerWork(handle, i, &need)) return;
+            if (!PsdSizeAllowed(w, h) || !GetPsd().layerWork(handle, i, &need)) return;
             workBuf.resize(need);
             maskBuf.assign((size_t)(w * h), 0);
             if (!decode(handle, i, maskBuf.data(), maskBuf.size(), (size_t)w,
@@ -1728,7 +1765,11 @@ struct PsdDocument {
     // Coverage at an output pixel.
     unsigned OutputCoverage(const std::vector<PsdMask>& masks, int x, int y) const
     {
-        return Coverage(masks, (int)((x + 0.5) / scale), (int)((y + 0.5) / scale));
+        if (scale >= 1.0) return Coverage(masks, x, y);
+        const PsdTap h = TapAt(x, 1.0 / scale, 0, width);
+        const PsdTap v = TapAt(y, 1.0 / scale, 0, height);
+        return Bilinear(Coverage(masks, h.a, v.a), Coverage(masks, h.b, v.a),
+                        Coverage(masks, h.a, v.b), Coverage(masks, h.b, v.b), h.t, v.t);
     }
 
     // Writes one premultiplied pixel from a straight-alpha source and final alpha.
@@ -1744,8 +1785,8 @@ struct PsdDocument {
         }
     }
 
-    // Decodes a layer once: cropped to the canvas, masked, and sampled to the output
-    // size by nearest neighbor. Fails for layers without pixels.
+    // Decodes a layer once: cropped to the canvas, masked, and copied 1:1 or sampled
+    // bilinearly to the output size. Fails for layers without pixels.
     bool Patch(int i, const PsdPatch*& outPatch, const StopFlag& stop) const
     {
         if (cacheState[i] == 1) {
@@ -1763,7 +1804,7 @@ struct PsdDocument {
         const RECT canvas = { 0, 0, width, height };
         const RECT bounds = { n.left, n.top, n.right, n.bottom };
         RECT crop;
-        if (!SizeAllowed(w, h) || !IntersectRect(&crop, &canvas, &bounds))
+        if (!PsdSizeAllowed(w, h) || !IntersectRect(&crop, &canvas, &bounds))
             return empty();
 
         size_t need = 0;
@@ -1783,28 +1824,40 @@ struct PsdDocument {
                 std::max(1, (int)(crop.bottom * scale + 0.5) - patch.y)))
             return empty();
 
-        std::vector<int> columns((size_t)patch.image.width);
-        for (int x = 0; x < patch.image.width; ++x)
-            columns[x] = std::clamp((int)((patch.x + x + 0.5) / scale),
-                                    (int)crop.left, (int)crop.right - 1);
+        // A canvas pixel of this layer, masked and premultiplied.
+        auto fetch = [&](BYTE* to, int cx, int cy) {
+            const BYTE* s = &pixelBuf[((size_t)(cy - n.top) * (size_t)w +
+                                       (size_t)(cx - n.left)) * 4];
+            unsigned a = s[3];
+            if (a && !masks.empty()) a = Div255(a * Coverage(masks, cx, cy));
+            Premultiply(to, s, a);
+        };
         BYTE* d = patch.image.pixels.data();
-        for (int y = 0; y < patch.image.height; ++y) {
-            if (stop) return false; // stays uncached
-            const int cy = std::clamp((int)((patch.y + y + 0.5) / scale),
-                                      (int)crop.top, (int)crop.bottom - 1);
-            const BYTE* row = &pixelBuf[(size_t)(cy - n.top) * (size_t)w * 4];
-            if (masks.empty()) {
+        if (scale >= 1.0) { // 1:1, no resampling
+            for (int y = 0; y < patch.image.height; ++y) {
+                if (stop) return false; // stays uncached
+                for (int x = 0; x < patch.image.width; ++x, d += 4)
+                    fetch(d, patch.x + x, patch.y + y);
+            }
+        } else { // interpolate premultiplied values, so edges get no fringes
+            const double step = 1.0 / scale;
+            std::vector<PsdTap> columns((size_t)patch.image.width);
+            for (int x = 0; x < patch.image.width; ++x)
+                columns[x] = TapAt(patch.x + x, step, (int)crop.left, (int)crop.right);
+            for (int y = 0; y < patch.image.height; ++y) {
+                if (stop) return false; // stays uncached
+                const PsdTap row =
+                    TapAt(patch.y + y, step, (int)crop.top, (int)crop.bottom);
                 for (int x = 0; x < patch.image.width; ++x, d += 4) {
-                    const BYTE* s = row + (size_t)(columns[x] - n.left) * 4;
-                    Premultiply(d, s, s[3]);
-                }
-            } else {
-                for (int x = 0; x < patch.image.width; ++x, d += 4) {
-                    const int cx = columns[x];
-                    const BYTE* s = row + (size_t)(cx - n.left) * 4;
-                    unsigned a = s[3];
-                    if (a) a = Div255(a * Coverage(masks, cx, cy));
-                    Premultiply(d, s, a);
+                    const PsdTap& col = columns[x];
+                    BYTE q[4][4];
+                    fetch(q[0], col.a, row.a);
+                    fetch(q[1], col.b, row.a);
+                    fetch(q[2], col.a, row.b);
+                    fetch(q[3], col.b, row.b);
+                    for (int k = 0; k < 4; ++k)
+                        d[k] = (BYTE)Bilinear(q[0][k], q[1][k], q[2][k], q[3][k],
+                                              col.t, row.t);
                 }
             }
         }
@@ -1962,8 +2015,10 @@ struct PsdDocument {
         const PsdApi& api = GetPsd();
         size_t need = 0;
         if (merged && visible == Defaults() && api.compositeWork(handle, &need)) {
-            Image whole;
-            if (!whole.Allocate(width, height)) return false;
+            Image whole; // may exceed kMaxPixels; Load has checked the size
+            whole.width = width;
+            whole.height = height;
+            whole.pixels.resize((size_t)width * height * 4);
             std::vector<uint8_t> work(need);
             if (api.composite(handle, whole.pixels.data(), whole.pixels.size(),
                               (size_t)width * 4, work.data(), work.size(),
@@ -1976,11 +2031,24 @@ struct PsdDocument {
                 }
                 if (!img.Allocate(out.cx, out.cy)) return false;
                 BYTE* d = img.pixels.data();
+                const double stepX = (double)width / img.width;
+                const double stepY = (double)height / img.height;
+                std::vector<PsdTap> columns((size_t)img.width);
+                for (int x = 0; x < img.width; ++x)
+                    columns[x] = TapAt(x, stepX, 0, width);
                 for (int y = 0; y < img.height; ++y) {
-                    const size_t sy = (size_t)((long long)y * height / img.height);
-                    const BYTE* row = &whole.pixels[sy * width * 4];
-                    for (int x = 0; x < img.width; ++x, d += 4)
-                        memcpy(d, row + (size_t)((long long)x * width / img.width) * 4, 4);
+                    if (stop) return false;
+                    const PsdTap row = TapAt(y, stepY, 0, height);
+                    const BYTE* top = &whole.pixels[(size_t)row.a * width * 4];
+                    const BYTE* bottom = &whole.pixels[(size_t)row.b * width * 4];
+                    for (int x = 0; x < img.width; ++x, d += 4) {
+                        const PsdTap& col = columns[x];
+                        const size_t a = (size_t)col.a * 4, b = (size_t)col.b * 4;
+                        for (int k = 0; k < 4; ++k)
+                            d[k] = (BYTE)Bilinear(top[a + k], top[b + k],
+                                                  bottom[a + k], bottom[b + k],
+                                                  col.t, row.t);
+                    }
                 }
                 return !stop;
             }
