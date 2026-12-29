@@ -77,6 +77,7 @@ static const UINT kFit = WM_APP + 5; // make the viewer window cover the screen
 static const UINT_PTR kCounterTimer = 1;
 static const UINT_PTR kAnimTimer = 2;
 static const UINT_PTR kToastTimer = 3;
+static const UINT_PTR kTurnTimer = 4; // Opus loaded nothing (end of the folder)
 static const UINT_PTR kRevealTimer = 0x444F5649; // set on the Opus frame; unlikely to clash
 static const UINT kRevealMs = 50;
 static const DWORD kDwmNoTransitions = 3; // DWMWA_TRANSITIONS_FORCEDISABLED
@@ -4212,16 +4213,12 @@ static void NextFrame(HWND hwnd, Viewer* v)
 
 // Kept per thread rather than per viewer, so it survives a new viewer window.
 struct InputGate {
-    DWORD ready = 0; // when the current image appeared
+    WPARAM heldKey = 0; // the step key held down, 0 for none
     DWORD turnStart = 0; // when the next file was requested from Opus
     int turning = 0; // direction of that request: -1, +1, or 0 for none
+    int queued = 0; // net taps and notches still to be carried out
 };
 static thread_local InputGate t_gate;
-
-static void MarkReady() { t_gate.ready = GetTickCount(); }
-
-// True for input that was generated before the current image appeared.
-static bool OlderThanImage(DWORD time) { return (LONG)(time - t_gate.ready) < 0; }
 
 // True while Opus has not yet loaded the file requested in this direction.
 static bool Turning(int dir)
@@ -4239,13 +4236,19 @@ static bool IsStepKey(WPARAM key)
     return IsBackKey(key) || key == VK_RIGHT || key == VK_DOWN || key == VK_NEXT;
 }
 
-// True if a step key must be ignored. Auto-repeats count only while the key is
-// really held down, and only if they are newer than the image on screen.
-static bool StaleKey(WPARAM key, LPARAM flags, DWORD time)
+static bool AnyTurn() { return Turning(-1) || Turning(1); }
+
+// True if an auto-repeat must be ignored.
+static bool StaleRepeat(WPARAM key)
 {
-    if (Turning(IsBackKey(key) ? -1 : 1)) return true;
-    if (!(flags & (1L << 30))) return false; // a fresh press
-    return !(GetAsyncKeyState((int)key) & 0x8000) || OlderThanImage(time);
+    return AnyTurn() || t_gate.queued != 0 || !(GetAsyncKeyState((int)key) & 0x8000);
+}
+
+static void ResetGate()
+{
+    t_gate.heldKey = 0;
+    t_gate.turning = 0;
+    t_gate.queued = 0;
 }
 
 // ================================================================ Pages
@@ -4489,6 +4492,27 @@ static void StepPage(HWND hwnd, Viewer* v, int direction, bool jump = false)
     v->pending = PostMessageW(hwnd, kStep, jump, direction) != FALSE;
 }
 
+// Carries out one queued step, if there is one and nothing else is waiting.
+static void DrainQueue(HWND hwnd, Viewer* v)
+{
+    if (!v->session && !v->media) {
+        t_gate.queued = 0;
+        return;
+    }
+    if (!t_gate.queued || v->pending) return;
+    const int dir = t_gate.queued > 0 ? 1 : -1;
+    t_gate.queued -= dir;
+    StepPage(hwnd, v, dir);
+}
+
+// Adds fresh taps or wheel notches. A reversal discards the other direction.
+static void QueueSteps(HWND hwnd, Viewer* v, int steps)
+{
+    if (t_gate.queued && (steps > 0) != (t_gate.queued > 0)) t_gate.queued = 0;
+    t_gate.queued = std::clamp(t_gate.queued + steps, -32, 32);
+    if (!v->pending && !AnyTurn()) DrainQueue(hwnd, v);
+}
+
 // ================================================================ Input
 
 // True while the panel or bar is being dragged or the cursor rests inside one.
@@ -4532,7 +4556,7 @@ static bool ScrollPanel(HWND hwnd, Viewer* v, WPARAM wp)
 }
 
 // Returns false only when nothing is open, so Opus can handle the wheel.
-// One event moves at most one page, so every page is displayed.
+// Notches are queued and carried out one page at a time, so every page is displayed.
 static bool HandleWheel(HWND hwnd, Viewer* v, WPARAM wp)
 {
     if (v->session || v->media) ShowPanel(hwnd, v);
@@ -4542,15 +4566,14 @@ static bool HandleWheel(HWND hwnd, Viewer* v, WPARAM wp)
         v->media->SeekBy(delta > 0 ? -kSeekStep : kSeekStep);
         return true;
     }
-    if (Turning(delta > 0 ? -1 : 1) || OlderThanImage((DWORD)GetMessageTime())) {
-        v->wheel = 0; // swallow it
-        return true;
-    }
-    if (!v->session && !v->media) return false;
+    if (!v->session && !v->media && !AnyTurn()) return false;
     v->wheel += delta;
     const int notches = v->wheel / WHEEL_DELTA;
     v->wheel %= WHEEL_DELTA;
-    if (notches) StepPage(hwnd, v, notches > 0 ? -1 : 1);
+    if (notches) {
+        t_gate.heldKey = 0;
+        QueueSteps(hwnd, v, -notches);
+    }
     return true;
 }
 
@@ -4583,14 +4606,18 @@ static bool HandleMediaKey(HWND hwnd, Viewer* v, WPARAM key)
 }
 
 // False leaves the key (Space included) to Opus / QuickShow.
-static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags, DWORD time)
+static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags)
 {
     if (HandleMediaKey(hwnd, v, key)) return true;
     if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0) return false;
     // Swallowed even with no file open, so Opus cannot act on a stale repeat.
     const bool step = IsStepKey(key);
-    if (step && StaleKey(key, flags, time)) return true;
-    if (!v->session && !v->media) return false;
+    const bool repeat = (flags & (1L << 30)) != 0;
+    if (step && repeat && (key != t_gate.heldKey || v->pending || StaleRepeat(key)))
+        return true;
+    const bool fresh = step && !repeat;
+    if (fresh) t_gate.heldKey = key;
+    if (!v->session && !v->media && !(fresh && AnyTurn())) return false;
 
     if (key == VK_ESCAPE) {
         if (!v->zooming) return false; // let Opus close the viewer as usual
@@ -4598,7 +4625,9 @@ static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags, DWORD time
         return true;
     }
     if (step) {
-        StepPage(hwnd, v, IsBackKey(key) ? -1 : 1);
+        const int dir = IsBackKey(key) ? -1 : 1;
+        if (repeat) StepPage(hwnd, v, dir);
+        else QueueSteps(hwnd, v, dir);
         return true;
     }
     if (!v->session || (key != VK_HOME && key != VK_END)) return false;
@@ -4635,14 +4664,17 @@ static HWND ViewerFor(HWND target)
 static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
 {
     MSG* m = reinterpret_cast<MSG*>(lp);
-    if (code == HC_ACTION && wp == PM_REMOVE && m->message == WM_KEYDOWN) {
+    if (code == HC_ACTION && wp == PM_REMOVE &&
+        (m->message == WM_KEYUP || m->message == WM_SYSKEYUP)) {
+        if (IsStepKey(m->wParam) && m->wParam == t_gate.heldKey) t_gate.heldKey = 0;
+    } else if (code == HC_ACTION && wp == PM_REMOVE && m->message == WM_KEYDOWN) {
         const HWND viewer = ViewerFor(m->hwnd);
         if (Viewer* v = ViewerData(viewer)) {
-            if (m->wParam != VK_SPACE &&
-                HandleKey(viewer, v, m->wParam, m->lParam, m->time))
+            if (m->wParam != VK_SPACE && HandleKey(viewer, v, m->wParam, m->lParam))
                 m->message = WM_NULL; // consumed
         } else if (IsStepKey(m->wParam) && (m->lParam & (1L << 30)) &&
-                   StaleKey(m->wParam, m->lParam, m->time)) {
+                   StaleRepeat(m->wParam)) {
+            // heldKey is not required here: the file list keeps its own key repeat.
             m->message = WM_NULL; // stale repeat aimed at the Opus file list
         }
     }
@@ -4677,6 +4709,7 @@ static void Clear(HWND hwnd, Viewer* v)
 {
     KillTimer(hwnd, kCounterTimer);
     Unload(hwnd, v);
+    ResetGate(); // also covers WM_DESTROY, which calls Clear
     v->shown.reset();
     SetRectEmpty(&v->view);
     v->counter = v->layers = false;
@@ -4692,14 +4725,17 @@ static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
     // True if this file was reached by going past the previous or next end.
     const bool turned = Turning(-1) || Turning(1);
 
-    // On every way out: the requested file has arrived, and older input is stale.
+    // On every way out: the requested file has arrived, so carry on with the queue.
     struct Finished {
+        HWND hwnd;
+        Viewer* v;
         ~Finished()
         {
             t_gate.turning = 0;
-            MarkReady();
+            KillTimer(hwnd, kTurnTimer);
+            DrainQueue(hwnd, v);
         }
-    } finished;
+    } finished{ hwnd, v };
 
     Unload(hwnd, v);
     Reap(v);
@@ -4788,7 +4824,6 @@ static void OnMediaFrame(HWND hwnd, Viewer* v)
         UpdateZoom(v, true);
         if (first) {
             ShowCounter(hwnd, v); // the idle time starts with the picture
-            MarkReady();          // older held-key repeats are stale
         }
         repaint = true;
     }
@@ -4845,6 +4880,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             t_gate.turning = dir;
             t_gate.turnStart = GetTickCount();
             v->wheel = 0;
+            SetTimer(hwnd, kTurnTimer, kTurnTimeoutMs, nullptr);
             // Opus may load the file or destroy this window during the call,
             // so v must not be used afterwards.
             const UINT_PTR action = dir < 0 ? DVIEWERACTION_PREV : DVIEWERACTION_NEXT;
@@ -4861,7 +4897,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         try { ShowPage(hwnd, v, page, sub); } catch (...) { ShowFailure(hwnd, v); }
         Redraw(hwnd); // the inner page count may be new
         ShowCounter(hwnd, v); // the idle time starts once the page is on screen
-        MarkReady();
+        DrainQueue(hwnd, v);
         return 0;
     }
 
@@ -4916,7 +4952,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case DVPLUGINMSG_TRANSLATEACCEL: {
         MSG* m = reinterpret_cast<MSG*>(lp);
         if (!m || m->message != WM_KEYDOWN) return FALSE;
-        return HandleKey(hwnd, v, m->wParam, m->lParam, m->time);
+        return HandleKey(hwnd, v, m->wParam, m->lParam);
     }
 
     case DVPLUGINMSG_CLEAR:
@@ -5021,7 +5057,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return DLGC_WANTARROWS;
 
     case WM_KEYDOWN:
-        if (HandleKey(hwnd, v, wp, lp, (DWORD)GetMessageTime())) return 0;
+        if (HandleKey(hwnd, v, wp, lp)) return 0;
         break;
 
     case WM_TIMER:
@@ -5037,6 +5073,13 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             Redraw(hwnd);
         } else if (wp == kAnimTimer) {
             NextFrame(hwnd, v);
+        } else if (wp == kTurnTimer) {
+            KillTimer(hwnd, kTurnTimer);
+            if (t_gate.turning) { // nothing was loaded
+                if (t_gate.queued * t_gate.turning > 0) t_gate.queued = 0;
+                t_gate.turning = 0;
+                DrainQueue(hwnd, v);
+            }
         }
         return 0;
 
