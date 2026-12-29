@@ -56,6 +56,7 @@ static const int kVolumeStep = 1; // percent per press of -, =, Ctrl+Up or Ctrl+
 static const int kSnapDivisor = 100; // gaps up to 1/100 of the screen are closed
 static const double kSeekStep = 5.0; // seconds
 static const DWORD kTurnTimeoutMs = 1000; // longest wait for Opus to load the next file
+static const DWORD kPresentTimeoutMs = 10000; // longest wait for a loaded file to appear
 static const size_t kMaxFileBytes = 256u * 1024 * 1024; // largest single image file
 static const size_t kMaxPsdBytes = 1024u * 1024 * 1024; // largest PSD / PSB file
 static const size_t kMaxPdfBytes = 1024u * 1024 * 1024; // largest PDF inside a ZIP
@@ -3357,6 +3358,7 @@ struct Viewer {
     size_t page = 0; // page of the file, or entry of the ZIP
     size_t sub = 0; // page of the PDF inside a ZIP
     bool pending = false; // a step is posted but not yet handled
+    bool presented = false; // the file (or its error message) has reached the screen
     std::wstring message;
     int wheel = 0;
     bool counter = false; // the page index or media bar is up
@@ -4006,6 +4008,8 @@ static void UpdateOverlay(HWND hwnd, Viewer* v)
 
 // ================================================================ Rendering
 
+static void ReleaseTurn(HWND hwnd); // defined with the input gate
+
 // Draws the viewer window: the media, then the UI texture.
 static void Render(HWND hwnd, Viewer* v)
 {
@@ -4013,18 +4017,26 @@ static void Render(HWND hwnd, Viewer* v)
     const bool picture = v->shown && !IsRectEmpty(&v->view);
     if (!picture && v->message.empty()) return; // nothing is painted behind the media
     v->rendering = true;
-    bool changed = false;
+    bool changed = false, onScreen = false;
     D2dSurface& s = v->main;
     if (s.Prepare(v->factory.get(), hwnd, changed)) {
         if (changed) v->uiDirty = true;
         if (v->uiDirty) UpdateOverlay(hwnd, v);
         s.Begin();
-        if (picture && s.frame.Upload(s.target.get(), s.limit, *v->shown))
+        bool drawn = false;
+        if (picture && s.frame.Upload(s.target.get(), s.limit, *v->shown)) {
             s.frame.Draw(s.target.get(), s.context.get(), v->view, v->shown->rotation);
+            drawn = true;
+        }
         if (s.ui && !v->boxes.empty()) s.DrawUi();
         if (!s.End()) v->uiDirty = true;
+        else onScreen = drawn;
     }
     v->rendering = false;
+    if (onScreen) {
+        v->presented = true;
+        ReleaseTurn(hwnd); // last: v is not used after this
+    }
 }
 
 // Draws the zoom overlay. The pixels are scaled by the GPU.
@@ -4216,6 +4228,7 @@ struct InputGate {
     WPARAM heldKey = 0; // the step key held down, 0 for none
     DWORD turnStart = 0; // when the next file was requested from Opus
     int turning = 0; // direction of that request: -1, +1, or 0 for none
+    DWORD limit = kTurnTimeoutMs; // how long 'turning' may stay set after turnStart
     bool flushing = false; // FlushStepKeys is removing messages
 };
 static thread_local InputGate t_gate;
@@ -4223,7 +4236,7 @@ static thread_local InputGate t_gate;
 // True while Opus has not yet loaded the file requested in this direction.
 static bool Turning(int dir)
 {
-    return t_gate.turning == dir && GetTickCount() - t_gate.turnStart < kTurnTimeoutMs;
+    return t_gate.turning == dir && GetTickCount() - t_gate.turnStart < t_gate.limit;
 }
 
 static bool IsBackKey(WPARAM key)
@@ -4271,6 +4284,15 @@ static void FlushStepKeys()
         if (!PeekMessageW(&removed, nullptr, msg.message, msg.message, PM_REMOVE)) break;
     }
     t_gate.flushing = false;
+}
+
+// The requested file is on screen: accept the next step.
+static void ReleaseTurn(HWND hwnd)
+{
+    if (!t_gate.turning) return;
+    t_gate.turning = 0;
+    KillTimer(hwnd, kTurnTimer);
+    FlushStepKeys();
 }
 
 // ================================================================ Pages
@@ -4380,7 +4402,9 @@ static void ShowFailure(HWND hwnd, Viewer* v)
                       std::to_wstring((v->inner ? v->sub : v->page) + 1) + L")";
     EndZoom(hwnd, v);
     ClipFrame(hwnd, v);
+    v->presented = true; // a broken file must never block stepping away
     RedrawNow(hwnd);
+    ReleaseTurn(hwnd);
 }
 
 static void Retire(Viewer* v, std::shared_ptr<Session> s)
@@ -4713,6 +4737,7 @@ static void Unload(HWND hwnd, Viewer* v)
     v->message.clear();
     v->size = v->told = {};
     v->uiDirty = true;
+    v->presented = false;
 }
 
 // Unloads and releases all pixel memory. Nothing is repainted.
@@ -4736,21 +4761,30 @@ static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
     // True if this file was reached by going past the previous or next end.
     const bool turned = Turning(-1) || Turning(1);
 
-    // On every way out: the requested file has arrived, so drop the keys typed meanwhile.
+    // On every way out: if the file is already on screen, open the gate and drop the
+    // keys typed meanwhile. Otherwise Render() does that when it draws the file.
     struct Finished {
         HWND hwnd;
+        const Viewer* v;
         ~Finished()
         {
-            t_gate.turning = 0;
-            KillTimer(hwnd, kTurnTimer);
-            FlushStepKeys();
+            if (v->presented) {
+                t_gate.turning = 0;
+                KillTimer(hwnd, kTurnTimer);
+                FlushStepKeys();
+            } else if (t_gate.turning) {
+                t_gate.turnStart = GetTickCount();
+                t_gate.limit = kPresentTimeoutMs;
+                SetTimer(hwnd, kTurnTimer, kPresentTimeoutMs, nullptr);
+            }
         }
-    } finished{ hwnd };
+    } finished{ hwnd, v };
 
     Unload(hwnd, v);
     Reap(v);
     auto fail = [&]() -> BOOL {
         Clear(hwnd, v);
+        v->presented = true; // nothing will be drawn, so do not hold the gate
         return FALSE;
     };
     if (!path) return fail();
@@ -4889,6 +4923,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (Turning(dir)) return 0;
             t_gate.turning = dir;
             t_gate.turnStart = GetTickCount();
+            t_gate.limit = kTurnTimeoutMs;
             v->wheel = 0;
             SetTimer(hwnd, kTurnTimer, kTurnTimeoutMs, nullptr);
             // Opus may load the file or destroy this window during the call,
