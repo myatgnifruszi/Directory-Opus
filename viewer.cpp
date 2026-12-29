@@ -1048,6 +1048,8 @@ struct Sdl {
     int (__cdecl* copyEx)(SdlRenderer*, SdlTexture*, const SdlRect*, const SdlRect*,
                           double, const SdlPoint*, int);
     void (__cdecl* present)(SdlRenderer*);
+    // Optional (SDL 2.0.12+): 0 = nearest, 1 = linear
+    int (__cdecl* setTextureScaleMode)(SdlTexture*, int);
     bool ok = false;
 
     Sdl()
@@ -1072,6 +1074,7 @@ struct Sdl {
         Bind(dll, copy, "SDL_RenderCopy");
         Bind(dll, copyEx, "SDL_RenderCopyEx");
         Bind(dll, present, "SDL_RenderPresent");
+        Bind(dll, setTextureScaleMode, "SDL_SetTextureScaleMode"); // not part of 'ok'
         ok = setMainReady && setHint && init && quit && flushEvents && createWindowFrom &&
              destroyWindow && createRenderer && destroyRenderer && rendererInfo &&
              createTexture && destroyTexture && updateTexture && textureBlend &&
@@ -1161,6 +1164,7 @@ struct ImageTexture {
                         Reset();
                         return false;
                     }
+                    if (sdl.setTextureScaleMode) sdl.setTextureScaleMode(texture, 1);
                     sdl.textureBlend(texture, kSdlBlendNone);
                     tiles.push_back({ texture, area });
                 }
@@ -1267,7 +1271,7 @@ struct Surface {
         handle = sdl.createWindowFrom(hwnd);
         if (!handle) return false;
         // Direct3D only: other drivers would try to recreate the foreign window.
-        for (const char* driver : { "direct3d", "direct3d11" }) {
+        for (const char* driver : { "direct3d11", "direct3d" }) {
             sdl.setHint("SDL_RENDER_DRIVER", driver);
             renderer = sdl.createRenderer(handle, -1, kSdlAccelerated);
             if (renderer) break;
@@ -2772,10 +2776,16 @@ struct Media {
         format->pb = io;
         format->interrupt_callback.callback = Interrupt;
         format->interrupt_callback.opaque = this;
+        format->flags |= AVFMT_FLAG_NOBUFFER;
         if (f.avformat_open_input(&format, "", nullptr, nullptr) < 0) return false;
-        format->probesize = 256 * 1024;
-        format->max_analyze_duration = 500000; // 0.5 s
+        format->probesize = 32 * 1024;
+        format->max_analyze_duration = 0; // FFmpeg's default; probesize is the limit
         if (f.avformat_find_stream_info(format, nullptr) < 0) return false;
+        // NOBUFFER discards what the analysis read, so go back to the beginning.
+        const int64_t begin =
+            format->start_time != AV_NOPTS_VALUE ? format->start_time : 0;
+        if (f.av_seek_frame(format, -1, begin, AVSEEK_FLAG_BACKWARD) < 0)
+            f.av_seek_frame(format, -1, 0, AVSEEK_FLAG_BYTE);
 
         vi = f.av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
         ai = f.av_find_best_stream(format, AVMEDIA_TYPE_AUDIO, -1, vi, nullptr, 0);
@@ -3286,26 +3296,6 @@ struct Media {
         return 0;
     }
 };
-
-// Display size of a media file, without decoding it.
-static bool ProbeMedia(const wchar_t* path, SIZE& size)
-{
-    Media media;
-    media.path = path;
-    if (!media.OpenContainer()) return false;
-    size = kAudioSize;
-    if (media.vi >= 0) {
-        const AVCodecParameters* p = media.format->streams[media.vi]->codecpar;
-        if (p->width > 0 && p->height > 0) {
-            size = { p->width, p->height };
-            const AVRational sar = p->sample_aspect_ratio;
-            if (sar.num > 0 && sar.den > 0)
-                size.cx = std::max(1L, (LONG)((long long)p->width * sar.num / sar.den));
-            if (media.rotation == 90 || media.rotation == 270) std::swap(size.cx, size.cy);
-        }
-    }
-    return true;
-}
 
 // ================================================================ Viewer
 
@@ -3984,6 +3974,7 @@ static void UpdateOverlay(HWND hwnd, Viewer* v)
         sdl.setHint("SDL_RENDER_SCALE_QUALITY", "0"); // drawn 1:1
         s.ui = sdl.createTexture(s.renderer, kSdlArgb8888, kSdlStreaming, size.cx, size.cy);
         if (!s.ui) return;
+        if (sdl.setTextureScaleMode) sdl.setTextureScaleMode(s.ui, 0);
         s.uiSize = size;
         sdl.textureBlend(s.ui, kSdlBlendAlpha);
         changed = all;
@@ -5115,7 +5106,14 @@ PLUGIN_EXPORT BOOL DVP_IdentifyFileW(HWND hwnd, LPWSTR name, LPVIEWERPLUGINFILEI
     SIZE size = {};
     try {
         if (IsMedia(name)) {
-            if (!ProbeMedia(name, size)) return FALSE;
+            // Not opened here: OnMediaFrame reports the size with the first frame.
+            if (!GetFfmpeg().ok) return FALSE;
+            info->dwFlags |= DVPFIF_CanReturnViewer;
+            info->wMajorType = DVPMajorType_Image;
+            info->wMinorType = 0;
+            info->szImageSize = {};
+            info->iNumBits = 0;
+            return TRUE;
         } else if (IsZip(name)) {
             Archive archive;
             if (!archive.Open(name)) return FALSE;
