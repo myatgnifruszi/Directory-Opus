@@ -1048,8 +1048,12 @@ struct Sdl {
     int (__cdecl* copyEx)(SdlRenderer*, SdlTexture*, const SdlRect*, const SdlRect*,
                           double, const SdlPoint*, int);
     void (__cdecl* present)(SdlRenderer*);
-    // Optional (SDL 2.0.12+): 0 = nearest, 1 = linear
+    // Optional (SDL 2.0.12+): 0 = nearest, 1 = linear, 2 = best
     int (__cdecl* setTextureScaleMode)(SdlTexture*, int);
+    // Optional: used to build mipmaps with the OpenGL renderer
+    int (__cdecl* glBind)(SdlTexture*, float*, float*);
+    int (__cdecl* glUnbind)(SdlTexture*);
+    void* (__cdecl* glProc)(const char*);
     bool ok = false;
 
     Sdl()
@@ -1075,6 +1079,9 @@ struct Sdl {
         Bind(dll, copyEx, "SDL_RenderCopyEx");
         Bind(dll, present, "SDL_RenderPresent");
         Bind(dll, setTextureScaleMode, "SDL_SetTextureScaleMode"); // not part of 'ok'
+        Bind(dll, glBind, "SDL_GL_BindTexture");
+        Bind(dll, glUnbind, "SDL_GL_UnbindTexture");
+        Bind(dll, glProc, "SDL_GL_GetProcAddress");
         ok = setMainReady && setHint && init && quit && flushEvents && createWindowFrom &&
              destroyWindow && createRenderer && destroyRenderer && rendererInfo &&
              createTexture && destroyTexture && updateTexture && textureBlend &&
@@ -1112,6 +1119,27 @@ static void SdlStop()
 {
     Lock lock(SdlMutex());
     GetSdl().quit(kSdlInitVideo);
+}
+
+// Trilinear minification for smooth downscaling. Does nothing unless the renderer
+// is OpenGL with ordinary 2D textures. Call with SdlMutex held.
+static void BuildMipmaps(SdlTexture* texture)
+{
+    const Sdl& sdl = GetSdl();
+    if (!sdl.glBind || !sdl.glUnbind || !sdl.glProc) return;
+    float w = 0, h = 0;
+    if (sdl.glBind(texture, &w, &h) != 0) return;
+    typedef void (__stdcall* ParameterFn)(unsigned, unsigned, int);
+    typedef void (__stdcall* GenerateFn)(unsigned);
+    const auto parameter = reinterpret_cast<ParameterFn>(sdl.glProc("glTexParameteri"));
+    auto generate = reinterpret_cast<GenerateFn>(sdl.glProc("glGenerateMipmap"));
+    if (!generate)
+        generate = reinterpret_cast<GenerateFn>(sdl.glProc("glGenerateMipmapEXT"));
+    if (parameter && generate && w <= 1.0f) { // larger means a rectangle texture
+        generate(0x0DE1); // GL_TEXTURE_2D
+        parameter(0x0DE1, 0x2801, 0x2703); // MIN_FILTER = LINEAR_MIPMAP_LINEAR
+    }
+    sdl.glUnbind(texture);
 }
 
 // An image on the GPU. Images larger than the texture limit are split into tiles.
@@ -1157,14 +1185,21 @@ struct ImageTexture {
                 for (int x = 0; x < img.width; x += limit) {
                     const SdlRect area = { x, y, std::min(limit, img.width - x),
                                            std::min(limit, img.height - y) };
-                    sdl.setHint("SDL_RENDER_SCALE_QUALITY", "1"); // bilinear
+                    sdl.setHint("SDL_RENDER_SCALE_QUALITY", "2"); // best
                     SdlTexture* texture = sdl.createTexture(
                         renderer, kSdlArgb8888, access, area.w, area.h);
+                    if (!texture) {
+                        sdl.setHint("SDL_RENDER_SCALE_QUALITY", "1"); // bilinear
+                        texture = sdl.createTexture(
+                            renderer, kSdlArgb8888, access, area.w, area.h);
+                    }
                     if (!texture) {
                         Reset();
                         return false;
                     }
-                    if (sdl.setTextureScaleMode) sdl.setTextureScaleMode(texture, 1);
+                    if (sdl.setTextureScaleMode &&
+                        sdl.setTextureScaleMode(texture, 2) != 0)
+                        sdl.setTextureScaleMode(texture, 1);
                     sdl.textureBlend(texture, kSdlBlendNone);
                     tiles.push_back({ texture, area });
                 }
@@ -1172,10 +1207,12 @@ struct ImageTexture {
             width = img.width;
             height = img.height;
         }
-        for (const Tile& t : tiles)
+        for (const Tile& t : tiles) {
             sdl.updateTexture(t.texture, nullptr,
                               &img.pixels[((size_t)t.area.y * img.width + t.area.x) * 4],
                               img.width * 4);
+            BuildMipmaps(t.texture);
+        }
         revision = pic.revision;
         return true;
     }
@@ -1219,6 +1256,7 @@ struct Surface {
     ImageTexture frame;
     SdlTexture* ui = nullptr;
     SIZE uiSize = {};
+    WNDPROC sdlProc = nullptr; // SDL's procedure, used only to report resizes
 
     Surface() = default;
     Surface(const Surface&) = delete;
@@ -1254,28 +1292,51 @@ struct Surface {
         size = {};
     }
 
-    // Creates the renderer, or recreates it after the window changed size.
+    // Lets SDL update its window size and viewport. Call with SdlMutex held.
+    void ReportResize()
+    {
+        if (!sdlProc) return;
+        WINDOWPOS pos = {};
+        pos.hwnd = window;
+        pos.flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                    0x0800 | 0x1000; // NOCLIENTSIZE, NOCLIENTMOVE: no second WM_SIZE
+        CallWindowProcW(sdlProc, window, WM_WINDOWPOSCHANGED, 0,
+                        reinterpret_cast<LPARAM>(&pos));
+        GetSdl().flushEvents(0, 0xFFFF);
+    }
+
+    // Creates the renderer once per window; a resize keeps it and its textures.
     bool Prepare(HWND hwnd, bool& created)
     {
         created = false;
         RECT rc = {};
         GetClientRect(hwnd, &rc);
         if (IsRectEmpty(&rc)) return false;
-        if (renderer && window == hwnd && size.cx == rc.right && size.cy == rc.bottom)
+        if (renderer && window == hwnd) {
+            if (size.cx != rc.right || size.cy != rc.bottom) {
+                Lock lock(SdlMutex());
+                ReportResize();
+                size = { rc.right, rc.bottom };
+                created = true;
+            }
             return true;
+        }
         Reset();
         const Sdl& sdl = GetSdl();
         Lock lock(SdlMutex());
         window = hwnd;
         const LONG_PTR proc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        sdl.setHint("SDL_VIDEO_FOREIGN_WINDOW_OPENGL", "1");
         handle = sdl.createWindowFrom(hwnd);
         if (!handle) return false;
-        // Direct3D only: other drivers would try to recreate the foreign window.
-        for (const char* driver : { "direct3d11", "direct3d" }) {
-            sdl.setHint("SDL_RENDER_DRIVER", driver);
+        sdl.setHint("SDL_RENDER_DRIVER", "opengl");
+        renderer = sdl.createRenderer(handle, -1, kSdlAccelerated);
+        if (!renderer) {
+            sdl.setHint("SDL_RENDER_DRIVER", ""); // let SDL choose
             renderer = sdl.createRenderer(handle, -1, kSdlAccelerated);
-            if (renderer) break;
         }
+        const LONG_PTR hooked = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        sdlProc = hooked != proc ? reinterpret_cast<WNDPROC>(hooked) : nullptr;
         // SDL subclassed the window. Our procedure takes it back, so SDL never touches
         // input or focus; size changes are handled by recreating the renderer.
         SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc);
@@ -4200,21 +4261,54 @@ static void NextFrame(HWND hwnd, Viewer* v)
 
 // Kept per thread rather than per viewer, so it survives a new viewer window.
 struct InputGate {
-    DWORD ready = 0; // when the current image appeared
-    DWORD turnStart = 0; // when the next file was requested from Opus
-    int turning = 0; // direction of that request: -1, +1, or 0 for none
+    bool inFlight = false; // waiting for Opus to load the neighbouring file
+    int inFlightDir = 0; // direction of that request: -1 or +1
+    int pendingSteps = 0; // net taps and notches still to be carried out
+    DWORD cutoffTime = 0; // auto-repeats older than this are stale
+    DWORD inFlightStart = 0; // for requests Opus never answers
 };
 static thread_local InputGate t_gate;
+static const UINT_PTR kTurnTimer = 4;
 
-static void MarkReady() { t_gate.ready = GetTickCount(); }
+static void MarkReady() { t_gate.cutoffTime = GetTickCount(); }
 
-// True for input that was generated before the current image appeared.
-static bool OlderThanImage(DWORD time) { return (LONG)(time - t_gate.ready) < 0; }
-
-// True while Opus has not yet loaded the file requested in this direction.
-static bool Turning(int dir)
+static void AdvanceCutoff(DWORD time)
 {
-    return t_gate.turning == dir && GetTickCount() - t_gate.turnStart < kTurnTimeoutMs;
+    if ((LONG)(time - t_gate.cutoffTime) > 0) t_gate.cutoffTime = time;
+}
+
+// Gives up on an unanswered request, such as Next on the last file.
+static void ExpireTurn()
+{
+    if (!t_gate.inFlight || GetTickCount() - t_gate.inFlightStart < kTurnTimeoutMs)
+        return;
+    t_gate.inFlight = false;
+    if (t_gate.pendingSteps * t_gate.inFlightDir > 0) t_gate.pendingSteps = 0;
+}
+
+// Posts one queued step, if nothing else is under way.
+static void Drain(HWND hwnd, Viewer* v)
+{
+    if (t_gate.inFlight || v->pending || !t_gate.pendingSteps ||
+        (!v->session && !v->media))
+        return;
+    const int step = t_gate.pendingSteps > 0 ? 1 : -1;
+    if (PostMessageW(hwnd, kStep, FALSE, step)) {
+        v->pending = true;
+        t_gate.pendingSteps -= step;
+    }
+}
+
+// A fresh key press or a wheel notch. A reversal discards the old direction.
+static void QueueStep(HWND hwnd, Viewer* v, int dir, DWORD time)
+{
+    ExpireTurn();
+    const bool againstQueue = t_gate.pendingSteps * dir < 0;
+    if (againstQueue) t_gate.pendingSteps = 0;
+    if (againstQueue || (t_gate.inFlight && dir != t_gate.inFlightDir))
+        AdvanceCutoff(time);
+    t_gate.pendingSteps += dir;
+    Drain(hwnd, v);
 }
 
 static bool IsBackKey(WPARAM key)
@@ -4227,13 +4321,11 @@ static bool IsStepKey(WPARAM key)
     return IsBackKey(key) || key == VK_RIGHT || key == VK_DOWN || key == VK_NEXT;
 }
 
-// True if a step key must be ignored. Auto-repeats count only while the key is
-// really held down, and only if they are newer than the image on screen.
-static bool StaleKey(WPARAM key, LPARAM flags, DWORD time)
+// True if an auto-repeat must be ignored.
+static bool StaleRepeat(WPARAM key, DWORD time)
 {
-    if (Turning(IsBackKey(key) ? -1 : 1)) return true;
-    if (!(flags & (1L << 30))) return false; // a fresh press
-    return !(GetAsyncKeyState((int)key) & 0x8000) || OlderThanImage(time);
+    return t_gate.inFlight || (LONG)(time - t_gate.cutoffTime) < 0 ||
+           !(GetAsyncKeyState((int)key) & 0x8000);
 }
 
 // ================================================================ Pages
@@ -4520,7 +4612,7 @@ static bool ScrollPanel(HWND hwnd, Viewer* v, WPARAM wp)
 }
 
 // Returns false only when nothing is open, so Opus can handle the wheel.
-// One event moves at most one page, so every page is displayed.
+// Notches are queued and shown one at a time, so every page is displayed.
 static bool HandleWheel(HWND hwnd, Viewer* v, WPARAM wp)
 {
     if (v->session || v->media) ShowPanel(hwnd, v);
@@ -4530,15 +4622,14 @@ static bool HandleWheel(HWND hwnd, Viewer* v, WPARAM wp)
         v->media->SeekBy(delta > 0 ? -kSeekStep : kSeekStep);
         return true;
     }
-    if (Turning(delta > 0 ? -1 : 1) || OlderThanImage((DWORD)GetMessageTime())) {
-        v->wheel = 0; // swallow it
-        return true;
-    }
-    if (!v->session && !v->media) return false;
+    ExpireTurn();
+    if (!v->session && !v->media && !t_gate.inFlight) return false;
+    if ((v->wheel > 0 && delta < 0) || (v->wheel < 0 && delta > 0)) v->wheel = 0;
     v->wheel += delta;
     const int notches = v->wheel / WHEEL_DELTA;
     v->wheel %= WHEEL_DELTA;
-    if (notches) StepPage(hwnd, v, notches > 0 ? -1 : 1);
+    for (int i = abs(notches); i > 0; --i)
+        QueueStep(hwnd, v, notches > 0 ? -1 : 1, (DWORD)GetMessageTime());
     return true;
 }
 
@@ -4577,8 +4668,12 @@ static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags, DWORD time
     if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0) return false;
     // Swallowed even with no file open, so Opus cannot act on a stale repeat.
     const bool step = IsStepKey(key);
-    if (step && StaleKey(key, flags, time)) return true;
-    if (!v->session && !v->media) return false;
+    const bool repeat = (flags & (1L << 30)) != 0;
+    if (step) {
+        ExpireTurn();
+        if (repeat && (v->pending || StaleRepeat(key, time))) return true;
+    }
+    if (!v->session && !v->media && !(step && t_gate.inFlight)) return false;
 
     if (key == VK_ESCAPE) {
         if (!v->zooming) return false; // let Opus close the viewer as usual
@@ -4586,7 +4681,9 @@ static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags, DWORD time
         return true;
     }
     if (step) {
-        StepPage(hwnd, v, IsBackKey(key) ? -1 : 1);
+        const int dir = IsBackKey(key) ? -1 : 1;
+        if (repeat) StepPage(hwnd, v, dir);
+        else QueueStep(hwnd, v, dir, time);
         return true;
     }
     if (!v->session || (key != VK_HOME && key != VK_END)) return false;
@@ -4597,6 +4694,7 @@ static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags, DWORD time
     if (there && v->inner && v->inner->pdf)
         there = v->sub == (home ? 0 : v->inner->pages - 1);
     if (there) return v->zooming;
+    t_gate.pendingSteps = 0; // a jump replaces queued steps
     StepPage(hwnd, v, home ? -1 : 1, true);
     return true;
 }
@@ -4623,15 +4721,18 @@ static HWND ViewerFor(HWND target)
 static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
 {
     MSG* m = reinterpret_cast<MSG*>(lp);
-    if (code == HC_ACTION && wp == PM_REMOVE && m->message == WM_KEYDOWN) {
+    if (code == HC_ACTION && wp == PM_REMOVE && m->message == WM_KEYUP) {
+        if (IsStepKey(m->wParam)) AdvanceCutoff(m->time);
+    } else if (code == HC_ACTION && wp == PM_REMOVE && m->message == WM_KEYDOWN) {
         const HWND viewer = ViewerFor(m->hwnd);
         if (Viewer* v = ViewerData(viewer)) {
             if (m->wParam != VK_SPACE &&
                 HandleKey(viewer, v, m->wParam, m->lParam, m->time))
                 m->message = WM_NULL; // consumed
-        } else if (IsStepKey(m->wParam) && (m->lParam & (1L << 30)) &&
-                   StaleKey(m->wParam, m->lParam, m->time)) {
-            m->message = WM_NULL; // stale repeat aimed at the Opus file list
+        } else if (IsStepKey(m->wParam) && (m->lParam & (1L << 30))) {
+            ExpireTurn();
+            if (StaleRepeat(m->wParam, m->time))
+                m->message = WM_NULL; // stale repeat aimed at the Opus file list
         }
     }
     return CallNextHookEx(nullptr, code, wp, lp);
@@ -4678,16 +4779,21 @@ static void Clear(HWND hwnd, Viewer* v)
 static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
 {
     // True if this file was reached by going past the previous or next end.
-    const bool turned = Turning(-1) || Turning(1);
+    ExpireTurn();
+    const bool turned = t_gate.inFlight;
 
-    // On every way out: the requested file has arrived, and older input is stale.
+    // On every way out: the requested file has arrived, and older repeats are stale.
     struct Finished {
+        HWND window;
+        bool turned;
         ~Finished()
         {
-            t_gate.turning = 0;
+            t_gate.inFlight = false;
+            if (!turned) t_gate.pendingSteps = 0; // opened some other way
             MarkReady();
+            if (Viewer* v = ViewerData(window)) Drain(window, v);
         }
-    } finished;
+    } finished{ hwnd, turned };
 
     Unload(hwnd, v);
     Reap(v);
@@ -4816,7 +4922,10 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case kStep: {
         v->pending = false;
-        if (!v->session && !v->media) return 0;
+        if (!v->session && !v->media) {
+            t_gate.pendingSteps = 0;
+            return 0;
+        }
         const int dir = lp < 0 ? -1 : 1;
         const size_t count = v->session ? v->session->pages : 1;
         long long page = (long long)v->page, sub = (long long)v->sub;
@@ -4829,9 +4938,15 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             sub += dir; // within an embedded PDF
         } else if (dir < 0 ? v->page == 0 : v->page + 1 >= count) {
             // Past either end: ask Opus for the neighbouring file, once.
-            if (Turning(dir)) return 0;
-            t_gate.turning = dir;
-            t_gate.turnStart = GetTickCount();
+            ExpireTurn();
+            if (t_gate.inFlight) { // never overlap two requests
+                t_gate.pendingSteps += dir;
+                return 0;
+            }
+            t_gate.inFlight = true;
+            t_gate.inFlightDir = dir;
+            t_gate.inFlightStart = GetTickCount();
+            SetTimer(hwnd, kTurnTimer, kTurnTimeoutMs + 50, nullptr);
             v->wheel = 0;
             // Opus may load the file or destroy this window during the call,
             // so v must not be used afterwards.
@@ -4850,6 +4965,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         Redraw(hwnd); // the inner page count may be new
         ShowCounter(hwnd, v); // the idle time starts once the page is on screen
         MarkReady();
+        Drain(hwnd, v); // steps within a file do not pass through Load
         return 0;
     }
 
@@ -5025,6 +5141,10 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             Redraw(hwnd);
         } else if (wp == kAnimTimer) {
             NextFrame(hwnd, v);
+        } else if (wp == kTurnTimer) {
+            KillTimer(hwnd, kTurnTimer);
+            ExpireTurn();
+            Drain(hwnd, v);
         }
         return 0;
 
