@@ -1171,10 +1171,9 @@ struct D2dImage {
 
     // Draws into 'dst' (the box after rotation). Call between Begin and End.
     // With a device context the GPU prefilters when shrinking and uses cubic
-    // filtering when enlarging; 'context' may be null. While zooming, the fast
-    // bilinear sampler is used instead, so panning stays responsive.
-    void Draw(void* target, void* context, const RECT& dst, int rotation,
-              bool zooming) const
+    // filtering when enlarging, both fitted and zoomed. 'context' may be null,
+    // in which case the bilinear sampler is used as a fallback.
+    void Draw(void* target, void* context, const RECT& dst, int rotation) const
     {
         const float cx = (dst.left + dst.right) * 0.5f;
         const float cy = (dst.top + dst.bottom) * 0.5f;
@@ -1186,7 +1185,7 @@ struct D2dImage {
         const float s = rotation == 90 ? 1.0f : rotation == 270 ? -1.0f : 0.0f;
         const D2dMatrix turn = { c, s, -s, c,
                                  cx - c * cx + s * cy, cy - s * cx - c * cy };
-        if (context && !zooming) {
+        if (context) {
             const float sx = w / width, sy = h / height;
             for (const Tile& t : tiles) {
                 // Tile offset, then scale, then the turn about the center.
@@ -4245,8 +4244,7 @@ static void Render(HWND hwnd, Viewer* v)
                 const SIZE zoomSize = ZoomSize(v->shown->source, client);
                 dst = { v->panX, v->panY, v->panX + zoomSize.cx, v->panY + zoomSize.cy };
             }
-            s.frame.Draw(s.target.get(), s.context.get(), dst, v->shown->rotation,
-                         zooming);
+            s.frame.Draw(s.target.get(), s.context.get(), dst, v->shown->rotation);
             drawn = true;
         }
         if (!zooming && s.ui && !v->boxes.empty()) s.DrawUi();
