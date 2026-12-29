@@ -63,8 +63,6 @@ static const size_t kMaxPdfBytes = 1024u * 1024 * 1024; // largest PDF inside a 
 static const size_t kProbePdfBytes = 64u * 1024 * 1024; // largest PDF extracted to identify
 static const size_t kProbeBytes = 64u * 1024; // first read when probing a file
 static const size_t kMaxPacketBytes = 128u * 1024 * 1024; // demuxed data waiting to decode
-static const long long kMaxPixels = 100000000LL; // largest decoded image
-static const long long kMaxZoomPixels = 32000000LL; // largest rendered PDF page
 static const long long kLastPage = LLONG_MAX; // clamped to the last page
 static const SIZE kAudioSize = { 480, 160 }; // picture size for audio without cover art
 
@@ -404,7 +402,7 @@ static const Codecs& GetCodecs()
 
 static bool SizeAllowed(long long w, long long h)
 {
-    return w > 0 && h > 0 && w <= 65535 && h <= 65535 && w * h <= kMaxPixels;
+    return w > 0 && h > 0;
 }
 
 struct Image {
@@ -620,7 +618,7 @@ struct PdfDocument {
     // Pixel size of a page scaled to fit inside the box, or with 'cover' to cover it
     // (used for zoom detail). Pages are vector art, so small ones are enlarged too.
     // Returns 0 x 0 on failure.
-    SIZE PageSize(int index, SIZE box, bool cover, long long maxPixels = kMaxPixels) const
+    SIZE PageSize(int index, SIZE box, bool cover) const
     {
         PdfSizeF points = {};
         {
@@ -631,8 +629,7 @@ struct PdfDocument {
         if (!(w > 0 && h > 0)) return {};
         const double sx = box.cx / w, sy = box.cy / h;
         const double wanted = cover ? std::max(sx, sy) : std::min(sx, sy);
-        return Scaled(w, h, std::min({ wanted, sqrt(maxPixels / (w * h)) * 0.999,
-                                       65535.0 / w, 65535.0 / h }));
+        return Scaled(w, h, wanted);
     }
 
     // Renders a page on white at exactly the given size.
@@ -1306,7 +1303,7 @@ struct D2dSurface {
             context.reset(queried);
         window = hwnd;
         const UINT32 most = ComCall<UINT32>(target.get(), kTargetGetMaxBitmapSize);
-        limit = most ? (int)std::min<UINT32>(most, 65536) : 4096;
+        limit = most ? (int)most : 4096;
         size = { rc.right, rc.bottom };
         changed = true;
         return true;
@@ -1600,13 +1597,9 @@ static void BlendOnto(Image& dst, const Image& src, int left, int top, uint32_t 
     }
 }
 
-// Largest PSD canvas, layer or mask that is decoded. Anything above kMaxPixels is
-// shown downscaled; up to 4 x kMaxPixels the scale stays at 0.5 or more.
-static const long long kMaxPsdCanvasPixels = 4 * kMaxPixels;
-
 static bool PsdSizeAllowed(long long w, long long h)
 {
-    return w > 0 && h > 0 && w <= 65535 && h <= 65535 && w * h <= kMaxPsdCanvasPixels;
+    return w > 0 && h > 0;
 }
 
 // The two canvas pixels around an output pixel center, kept inside [lo, hi), and
@@ -1701,12 +1694,8 @@ struct PsdDocument {
         width = (int)info.width;
         height = (int)info.height;
         merged = info.hasMerged != 0;
-        scale = std::min(1.0, sqrt((double)kMaxPixels / ((double)width * height)));
-        out = (scale >= 1.0) ? SIZE{ width, height } : Scaled(width, height, scale);
-        while ((long long)out.cx * out.cy > kMaxPixels) { // rounding went over
-            scale *= 0.9999;
-            out = Scaled(width, height, scale);
-        }
+        scale = 1.0;
+        out = { width, height };
 
         layers.resize(info.layerCount);
         children.resize((size_t)info.layerCount + 1);
@@ -2048,7 +2037,7 @@ struct PsdDocument {
         const PsdApi& api = GetPsd();
         size_t need = 0;
         if (merged && visible == Defaults() && api.compositeWork(handle, &need)) {
-            Image whole; // may exceed kMaxPixels; Load has checked the size
+            Image whole; // full canvas size
             whole.width = width;
             whole.height = height;
             whole.pixels.resize((size_t)width * height * 4);
@@ -2122,8 +2111,7 @@ static JpegPtr ReadJpegHeader(const std::vector<BYTE>& data, int& w, int& h, int
     return tj;
 }
 
-// The JPEG decoder itself can produce 1/2, 1/4 or 1/8 size, which saves memory and
-// time. This is used only while the result still covers the screen.
+// Decodes at full native resolution; scaling is left to the GPU.
 static bool DecodeJpeg(const std::vector<BYTE>& data, Image& img, SIZE screen, SIZE& source)
 {
     const Codecs& c = GetCodecs();
@@ -2132,13 +2120,9 @@ static bool DecodeJpeg(const std::vector<BYTE>& data, Image& img, SIZE screen, S
     const JpegPtr tj = ReadJpegHeader(data, w, h, space);
     if (!tj || w <= 0 || h <= 0) return false;
 
-    int d = 1;
-    auto down = [&d](int n) { return (n + d - 1) / d; };
     (void)screen; // full resolution is kept for zooming
-    while (d < 8 && (long long)down(w) * down(h) > kMaxPixels)
-        d *= 2;
     source = { w, h };
-    if (!img.Allocate(down(w), down(h))) return false;
+    if (!img.Allocate(w, h)) return false;
 
     const bool cmyk = space == 3 || space == 4; // CMYK or YCCK
     const int flags = 256 /* fast upsample */ | 2048 /* fast DCT */;
@@ -2622,7 +2606,7 @@ static bool ProbeData(const std::vector<BYTE>& data, SIZE& size)
         ProbeJxl(data, w, h);
     }
 
-    if (w <= 0 || h <= 0 || w > 65535 || h > 65535) return false;
+    if (w <= 0 || h <= 0) return false;
     size = { (LONG)w, (LONG)h };
     return true;
 }
@@ -2784,7 +2768,7 @@ struct Session {
             } else if (pdf) {
                 pic->source = pdf->PageSize((int)page, screen, false);
                 if (!pdf->Render((int)page,
-                                 pdf->PageSize((int)page, screen, true, kMaxZoomPixels),
+                                 pdf->PageSize((int)page, screen, true),
                                  pic->full, stop))
                     return nullptr;
             } else {
@@ -5356,10 +5340,19 @@ PLUGIN_EXPORT BOOL DVP_IdentifyW(LPVIEWERPLUGININFOW info)
                     DVPFIF_OverrideInternal | DVPFIF_NoFileInformation;
     info->dwVersionHigh = MAKELONG(0, 1);
     info->dwVersionLow = 0;
-    Copy(info->lpszHandleExts, info->cchHandleExtsMax,
-         L".zip;.pdf;.psd;.psb;.jpg;.jpeg;.jpe;.jfif;.png;.webp;.jxl;.gif;"
-         L".mp4;.m4v;.mkv;.webm;.mov;.avi;.wmv;.flv;.mpg;.mpeg;.ts;.m2ts;"
-         L".mp3;.m4a;.aac;.flac;.wav;.ogg;.opus;.wma");
+    // Longer than the 260-character buffer Opus supplies, so hand it our own.
+    static wchar_t extensions[] =
+        L".zip;.pdf;.psd;.psb;.jpg;.jpeg;.jpe;.jfif;.png;.webp;.jxl;.gif;"
+        L".mp4;.m4v;.mkv;.webm;.mov;.avi;.wmv;.flv;.mpg;.mpeg;.ts;.m2ts;"
+        L".mp3;.m4a;.aac;.flac;.wav;.ogg;.opus;.wma;"
+        L".3gp;.3g2;.mj2;.f4v;.f4a;.mka;.mk3d;.divx;.asf;.mpe;.vob;.m1v;.m2v;"
+        L".m2t;.mts;.mp1;.mp2;.mpa;.m4b;.m4r;.ac3;.eac3;.w64;.aif;.aiff;.aifc;"
+        L".caf;.au;.snd;.oga;.ogv;.ogm;.spx;.amr;.awb;.ape;.wv;.tta;.tak;.mpc;"
+        L".dts;.dtshd;.thd;.mlp;.ra;.rm;.rmvb;.mxf;.gxf;.nut;.nsv;.dv;.y4m;"
+        L".ivf;.h261;.h263;.h264;.264;.h265;.265;.hevc;.vvc;.266;.obu;.mjpg;"
+        L".mjpeg;.vc1;.dsf;.dff;.voc;.swf;.wtv;.dvr-ms;.roq;.bik;.bk2;.smk;"
+        L".str;.pva;.amv";
+    info->lpszHandleExts = extensions;
     Copy(info->lpszName, info->cchNameMax, L"Viewer");
     info->uiMajorFileType = DVPMajorType_Image;
     info->idPlugin = kPluginGuid;
