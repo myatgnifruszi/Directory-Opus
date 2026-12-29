@@ -57,9 +57,6 @@ static const int kSnapDivisor = 100; // gaps up to 1/100 of the screen are close
 static const double kSeekStep = 5.0; // seconds
 static const DWORD kTurnTimeoutMs = 1000; // longest wait for Opus to load the next file
 static const DWORD kPresentTimeoutMs = 10000; // longest wait for a loaded file to appear
-static const size_t kMaxFileBytes = 256u * 1024 * 1024; // largest single image file
-static const size_t kMaxPsdBytes = 1024u * 1024 * 1024; // largest PSD / PSB file
-static const size_t kMaxPdfBytes = 1024u * 1024 * 1024; // largest PDF inside a ZIP
 static const size_t kProbePdfBytes = 64u * 1024 * 1024; // largest PDF extracted to identify
 static const size_t kProbeBytes = 64u * 1024; // first read when probing a file
 static const size_t kMaxPacketBytes = 128u * 1024 * 1024; // demuxed data waiting to decode
@@ -148,10 +145,17 @@ static long long ReadStart(const wchar_t* path, std::vector<BYTE>& data, size_t 
 
     LARGE_INTEGER size = {};
     if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0) return 0;
-    const size_t count = (size_t)std::min<long long>(size.QuadPart, (long long)limit);
+    // Unsigned comparison: (long long)SIZE_MAX would be -1.
+    const size_t count =
+        (size_t)std::min<unsigned long long>((unsigned long long)size.QuadPart, limit);
     data.resize(count);
-    DWORD got = 0;
-    if (!ReadFile(file, data.data(), (DWORD)count, &got, nullptr) || got != count) return 0;
+    // ReadFile takes a 32-bit length, so read in blocks.
+    for (size_t done = 0; done < count;) {
+        const DWORD want = (DWORD)std::min<size_t>(count - done, 64u * 1024 * 1024);
+        DWORD got = 0;
+        if (!ReadFile(file, data.data() + done, want, &got, nullptr) || !got) return 0;
+        done += got;
+    }
     return size.QuadPart;
 }
 
@@ -1682,10 +1686,10 @@ struct PsdDocument {
         if (!api.ok) return false;
         if (!data) {
             data = std::make_shared<std::vector<BYTE>>();
-            const long long total = ReadStart(path, *data, kMaxPsdBytes);
-            if (total <= 0 || total > (long long)kMaxPsdBytes) return false;
+            const long long total = ReadStart(path, *data, SIZE_MAX);
+            if (total <= 0 || (unsigned long long)total != data->size()) return false;
         }
-        if (data->empty() || data->size() > kMaxPsdBytes) return false;
+        if (data->empty()) return false;
         handle = api.open(data->data(), data->size());
         PsdInfo info = {};
         if (!handle || !api.info(handle, &info) ||
@@ -2179,21 +2183,21 @@ static bool DecodeJxl(const std::vector<BYTE>& data, Image& img)
     const Codecs& c = GetCodecs();
     if (!c.JxlReady() || !c.jxlOutSize || !c.jxlSetOut) return false;
 
-    // Declared before the decoder, so it is destroyed after it.
-    JxlPtr runner(nullptr, c.jxlRunnerDestroy);
-    JxlPtr dec(c.jxlCreate(nullptr), c.jxlDestroy);
+    // No parallel runner: jxl.dll decodes on the calling thread.
+    const JxlPtr dec(c.jxlCreate(nullptr), c.jxlDestroy);
     if (!dec) return false;
-    if (c.jxlSetRunner && c.jxlRunner && c.jxlRunnerCreate && c.jxlRunnerDestroy &&
-        c.jxlThreads) {
-        runner.reset(c.jxlRunnerCreate(nullptr, c.jxlThreads()));
-        if (runner) c.jxlSetRunner(dec.get(), c.jxlRunner, runner.get());
-    }
-    if (!FeedJxl(dec.get(), data, 0x40 | 0x1000)) return false;
+    if (!FeedJxl(dec.get(), data, 0x40 | 0x400 | 0x1000)) return false;
 
     const JxlFormat format = { 4, 2 /* uint8 */, 0, 0 };
+    bool haveBuffer = false;
     for (;;) {
         const int status = c.jxlProcess(dec.get());
-        if (status == 0x1000) break; // full image
+        if (status == 0x1000) break; // JXL_DEC_FULL_IMAGE
+        if (status == 0) { // JXL_DEC_SUCCESS: valid only if pixels were requested
+            if (!haveBuffer) return false;
+            break;
+        }
+        if (status == 0x400) continue; // JXL_DEC_FRAME
         if (status == 0x40) { // basic info
             JxlInfo info = {};
             if (c.jxlGetInfo(dec.get(), &info) != 0 || !img.Allocate(info.xsize, info.ysize))
@@ -2203,6 +2207,7 @@ static bool DecodeJxl(const std::vector<BYTE>& data, Image& img)
             if (c.jxlOutSize(dec.get(), &format, &size) != 0 || size != img.pixels.size() ||
                 c.jxlSetOut(dec.get(), &format, img.pixels.data(), size) != 0)
                 return false;
+            haveBuffer = true;
         } else {
             return false;
         }
@@ -2230,8 +2235,15 @@ static bool Decode(const Bytes& bytes, Picture& pic, SIZE screen, const StopFlag
     if (webp || memcmp(d, "GIF8", 4) == 0) {
         ok = DecodeGifOrWebp(bytes, pic, stop); // flattens each frame itself
     } else {
-        if (memcmp(d, "\x89PNG", 4) == 0) ok = DecodeStill(d, data.size(), pic.full);
-        else if (IsJxlData(d)) ok = DecodeJxl(data, pic.full);
+        if (memcmp(d, "\x89PNG", 4) == 0) {
+            ok = DecodeStill(d, data.size(), pic.full);
+        } else if (IsJxlData(d)) {
+            ok = DecodeJxl(data, pic.full);
+            if (!ok) { // try Skia, after freeing any partial buffer
+                pic.full = Image();
+                ok = DecodeStill(d, data.size(), pic.full);
+            }
+        }
         if (ok) FlattenAlpha(pic.full);
     }
     if (ok) pic.source = { pic.full.width, pic.full.height };
@@ -2330,7 +2342,7 @@ struct FileStream : ComObject<IInStream_> {
 
 struct MemoryStream : ComObject<ISeqOutStream> {
     std::vector<BYTE> data;
-    size_t limit = kMaxFileBytes;
+    size_t limit = SIZE_MAX;
     bool Supports(REFIID iid) override { return iid == IID_SeqOutStream; }
     STDMETHODIMP Write(const void* src, UINT32 size, UINT32* processed) override
     {
@@ -2375,9 +2387,9 @@ static bool IsArchivePage(const wchar_t* name)
            (IsPsd(name) && GetPsd().ok) || (IsMedia(name) && GetFfmpeg().ok);
 }
 
-static size_t EntryLimit(const wchar_t* name)
+static size_t EntryLimit(const wchar_t*)
 {
-    return IsPdf(name) ? kMaxPdfBytes : IsPsd(name) ? kMaxPsdBytes : kMaxFileBytes;
+    return SIZE_MAX;
 }
 
 struct Archive {
@@ -2637,11 +2649,11 @@ static bool ProbeFile(const wchar_t* path, SIZE& size)
 {
     std::vector<BYTE> data;
     const long long total = ReadStart(path, data, kProbeBytes);
-    if (total <= 0 || total > (long long)kMaxFileBytes) return false;
+    if (total <= 0) return false;
     if (ProbeData(data, size)) return true;
     // Large metadata blocks can push the dimensions past the first read.
     return total > (long long)data.size() &&
-           ReadStart(path, data, kMaxFileBytes) > 0 && ProbeData(data, size);
+           ReadStart(path, data, SIZE_MAX) > 0 && ProbeData(data, size);
 }
 
 // ================================================================ Sessions
@@ -2746,8 +2758,8 @@ struct Session {
     {
         auto data = std::make_shared<std::vector<BYTE>>();
         if (archive.pages.empty()) {
-            const long long total = ReadStart(path.c_str(), *data, kMaxFileBytes);
-            if (total <= 0 || total > (long long)kMaxFileBytes) return nullptr;
+            const long long total = ReadStart(path.c_str(), *data, SIZE_MAX);
+            if (total <= 0 || (unsigned long long)total != data->size()) return nullptr;
         } else {
             const Entry& e = archive.pages[page];
             if (!ExtractEntry(archive, e, EntryLimit(e.name.c_str()), *data))
@@ -5385,8 +5397,7 @@ PLUGIN_EXPORT BOOL DVP_IdentifyFileW(HWND hwnd, LPWSTR name, LPVIEWERPLUGINFILEI
         } else if (IsPsd(name)) {
             std::vector<BYTE> header;
             const long long total = ReadStart(name, header, 64);
-            if (!GetPsd().ok || total <= 0 || total > (long long)kMaxPsdBytes ||
-                !ProbeData(header, size))
+            if (!GetPsd().ok || total <= 0 || !ProbeData(header, size))
                 return FALSE;
         } else if (!IsSupportedImage(name) || !ProbeFile(name, size)) {
             return FALSE; // Opus can still try its own viewer
