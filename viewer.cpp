@@ -56,7 +56,6 @@ static const int kVolumeStep = 1; // percent per press of -, =, Ctrl+Up or Ctrl+
 static const int kSnapDivisor = 100; // gaps up to 1/100 of the screen are closed
 static const double kSeekStep = 5.0; // seconds
 static const DWORD kTurnTimeoutMs = 1000; // longest wait for Opus to load the next file
-static const DWORD kMediaWaitMs = 1500; // longest wait for the first video frame
 static const size_t kMaxFileBytes = 256u * 1024 * 1024; // largest single image file
 static const size_t kMaxPsdBytes = 1024u * 1024 * 1024; // largest PSD / PSB file
 static const size_t kMaxPdfBytes = 1024u * 1024 * 1024; // largest PDF inside a ZIP
@@ -809,12 +808,37 @@ struct AnimPlayer {
     Image composite, saved; // straight alpha; 'saved' is for kRestore
     Image scratch; // the single frame being decoded (buffer reused)
     std::vector<BYTE> file; // single-frame file (buffer reused)
-    Image ready; // the next frame, on white
+    Image ready, work; // next frame for the window; the worker's own buffer
     size_t readyIndex = 0;
     UINT readyDelay = 100;
-    bool hasReady = false;
+    bool hasReady = false, failed = false; // guarded by cs, as is 'ready'
     size_t next = 0; // index of the next frame to decode
     UINT delay = 100; // duration of frame 0, in milliseconds
+    CRITICAL_SECTION cs;
+    CONDITION_VARIABLE taken;
+    HANDLE thread = nullptr;
+    StopFlag quit{ false };
+
+    AnimPlayer()
+    {
+        InitializeCriticalSection(&cs);
+        InitializeConditionVariable(&taken);
+    }
+    AnimPlayer(const AnimPlayer&) = delete;
+    AnimPlayer& operator=(const AnimPlayer&) = delete;
+    ~AnimPlayer()
+    {
+        {
+            Lock lock(cs);
+            quit = true;
+        }
+        WakeAllConditionVariable(&taken);
+        if (thread) {
+            WaitForSingleObject(thread, INFINITE);
+            CloseHandle(thread);
+        }
+        DeleteCriticalSection(&cs);
+    }
 
     // Parses the file and decodes frame 0 into 'first'. Fails for still images.
     bool Open(Bytes bytes, Image& first, const StopFlag& stop)
@@ -834,18 +858,68 @@ struct AnimPlayer {
         next = 0;
     }
 
-    // Decodes the following frame into 'ready', wrapping around at the end.
-    void Prepare(const StopFlag& stop)
+    // After Open, the decoder state belongs to the worker thread.
+    void Start()
     {
-        hasReady = false;
-        try {
-            if (next >= info.frames.size()) Rewind();
-            if (Step(ready, readyDelay, stop)) {
-                readyIndex = next - 1;
-                hasReady = true;
+        thread = CreateThread(nullptr, 0, Run, this, 0, nullptr);
+        if (!thread) failed = true;
+    }
+
+    static DWORD WINAPI Run(void* p)
+    {
+        static_cast<AnimPlayer*>(p)->DecodeAhead();
+        return 0;
+    }
+
+    void DecodeAhead()
+    {
+        for (;;) {
+            {
+                Lock lock(cs);
+                while (!quit && hasReady)
+                    SleepConditionVariableCS(&taken, &cs, INFINITE);
+                if (quit) return;
             }
-        } catch (...) {
+            UINT duration = 100;
+            bool ok = false;
+            try {
+                if (next >= info.frames.size()) Rewind();
+                ok = Step(work, duration, quit); // unlocked
+            } catch (...) {
+            }
+            Lock lock(cs);
+            if (!ok) {
+                failed = true;
+                return;
+            }
+            std::swap(ready, work);
+            readyIndex = next - 1;
+            readyDelay = duration;
+            hasReady = true;
         }
+    }
+
+    // 1 = a frame is ready, 0 = still decoding, -1 = cannot continue
+    int Peek(size_t& index)
+    {
+        Lock lock(cs);
+        if (hasReady) {
+            index = readyIndex;
+            return 1;
+        }
+        return failed ? -1 : 0;
+    }
+
+    // Call only after Peek returned 1.
+    void Take(Image& shown, UINT& duration)
+    {
+        {
+            Lock lock(cs);
+            std::swap(shown, ready);
+            duration = readyDelay;
+            hasReady = false;
+        }
+        WakeAllConditionVariable(&taken);
     }
 
     // Builds a complete single-image file holding just this frame.
@@ -930,6 +1004,7 @@ struct Picture {
     std::shared_ptr<AnimPlayer> anim; // set for animations only
     uint32_t loops = 0; // 0 = forever
     int rotation = 0; // degrees clockwise, applied by the GPU
+    bool video = false; // a playback frame, updated repeatedly
     uint64_t revision = NextRevision();
 };
 
@@ -948,6 +1023,7 @@ struct SdlRendererInfo {
 static const uint32_t kSdlInitVideo = 0x20;
 static const uint32_t kSdlAccelerated = 0x02;
 static const uint32_t kSdlArgb8888 = 0x16362004;
+static const int kSdlStatic = 0;
 static const int kSdlStreaming = 1;
 static const int kSdlBlendNone = 0, kSdlBlendAlpha = 1;
 
@@ -1044,6 +1120,7 @@ struct ImageTexture {
     std::vector<Tile> tiles;
     int width = 0, height = 0;
     uint64_t revision = 0;
+    int access = 0;
 
     ImageTexture() = default;
     ImageTexture(const ImageTexture&) = delete;
@@ -1067,16 +1144,19 @@ struct ImageTexture {
         const Sdl& sdl = GetSdl();
         const Image& img = pic.full;
         if (pic.revision == revision) return true;
-        if (img.width != width || img.height != height) {
+        const int wantedAccess = pic.anim || pic.video ? kSdlStreaming : kSdlStatic;
+        if (img.width != width || img.height != height || wantedAccess != access) {
             Reset();
+            access = wantedAccess;
             tiles.reserve((size_t)((img.width + limit - 1) / limit) *
                           (size_t)((img.height + limit - 1) / limit));
             for (int y = 0; y < img.height; y += limit) {
                 for (int x = 0; x < img.width; x += limit) {
                     const SdlRect area = { x, y, std::min(limit, img.width - x),
                                            std::min(limit, img.height - y) };
+                    sdl.setHint("SDL_RENDER_SCALE_QUALITY", "1"); // bilinear
                     SdlTexture* texture = sdl.createTexture(
-                        renderer, kSdlArgb8888, kSdlStreaming, area.w, area.h);
+                        renderer, kSdlArgb8888, access, area.w, area.h);
                     if (!texture) {
                         Reset();
                         return false;
@@ -1775,8 +1855,8 @@ static bool DecodeJpeg(const std::vector<BYTE>& data, Image& img, SIZE screen, S
 
     int d = 1;
     auto down = [&d](int n) { return (n + d - 1) / d; };
-    const double need = std::max((double)screen.cx / w, (double)screen.cy / h);
-    while (d < 8 && (1.0 / (d * 2) >= need || (long long)down(w) * down(h) > kMaxPixels))
+    (void)screen; // full resolution is kept for zooming
+    while (d < 8 && (long long)down(w) * down(h) > kMaxPixels)
         d *= 2;
     source = { w, h };
     if (!img.Allocate(down(w), down(h))) return false;
@@ -1809,7 +1889,7 @@ static bool DecodeGifOrWebp(const Bytes& data, Picture& pic, const StopFlag& sto
 {
     auto player = std::make_shared<AnimPlayer>();
     if (player->Open(data, pic.full, stop)) {
-        player->Prepare(stop);
+        player->Start();
         pic.loops = player->info.loops;
         pic.anim = player;
         return !stop;
@@ -2693,6 +2773,8 @@ struct Media {
         format->interrupt_callback.callback = Interrupt;
         format->interrupt_callback.opaque = this;
         if (f.avformat_open_input(&format, "", nullptr, nullptr) < 0) return false;
+        format->probesize = 256 * 1024;
+        format->max_analyze_duration = 500000; // 0.5 s
         if (f.avformat_find_stream_info(format, nullptr) < 0) return false;
 
         vi = f.av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
@@ -2852,6 +2934,7 @@ struct Media {
         f.sws_scale(sws, last->data, last->linesize, 0, fh, data, stride);
         picture->source = source;
         picture->rotation = rotation;
+        picture->video = true;
         Publish(std::move(picture));
     }
 
@@ -3898,6 +3981,7 @@ static void UpdateOverlay(HWND hwnd, Viewer* v)
     Surface& s = v->main;
     if (!s.ui || s.uiSize.cx != size.cx || s.uiSize.cy != size.cy) {
         s.DropUi();
+        sdl.setHint("SDL_RENDER_SCALE_QUALITY", "0"); // drawn 1:1
         s.ui = sdl.createTexture(s.renderer, kSdlArgb8888, kSdlStreaming, size.cx, size.cy);
         if (!s.ui) return;
         s.uiSize = size;
@@ -3988,7 +4072,7 @@ static void UpdateZoom(Viewer* v, bool force = false)
     if (force || px != v->panX || py != v->panY) {
         v->panX = px;
         v->panY = py;
-        RepaintNow(v->zoom);
+        Repaint(v->zoom); // mouse moves coalesce into one paint
     }
 }
 
@@ -4075,6 +4159,7 @@ static void BeginZoom(HWND hwnd, Viewer* v, POINT click)
     SetCapture(hwnd);
     ShowWindow(v->zoom, SW_SHOWNOACTIVATE);
     UpdateZoom(v, true);
+    if (v->zoom) UpdateWindow(v->zoom); // no blank overlay on the first frame
 }
 
 // ================================================================ Animation
@@ -4092,7 +4177,7 @@ static void StartAnimation(HWND hwnd, Viewer* v)
 {
     KillTimer(hwnd, kAnimTimer);
     v->played = 0;
-    if (!v->shown || !v->shown->anim || !v->shown->anim->hasReady) return;
+    if (!v->shown || !v->shown->anim) return;
     v->due = GetTickCount64();
     ScheduleFrame(hwnd, v, v->shown->anim->delay);
 }
@@ -4105,16 +4190,19 @@ static void NextFrame(HWND hwnd, Viewer* v)
 
     Picture& pic = *v->shown;
     AnimPlayer& anim = *pic.anim;
-    if (!anim.hasReady) return;
-    if (anim.readyIndex == 0 && pic.loops && ++v->played >= pic.loops)
+    size_t index = 0;
+    const int state = anim.Peek(index);
+    if (state == 0) SetTimer(hwnd, kAnimTimer, 5, nullptr); // check again shortly
+    if (state <= 0) return;
+    if (index == 0 && pic.loops && ++v->played >= pic.loops)
         return; // stay on the last frame
 
-    std::swap(pic.full, anim.ready); // the old buffer is reused for the next decode
+    UINT duration = 100;
+    anim.Take(pic.full, duration); // the old buffer is reused
     pic.revision = NextRevision();
-    ScheduleFrame(hwnd, v, anim.readyDelay);
+    ScheduleFrame(hwnd, v, duration);
     // While zoomed, the viewer is fully covered, so only the overlay is painted.
     RepaintNow(v->zoom ? v->zoom : hwnd);
-    anim.Prepare(kNever);
 }
 
 // ================================================================ Input gate
@@ -4341,13 +4429,7 @@ static bool ShowEntry(HWND hwnd, Viewer* v, long long start)
         v->message = L"Loading " + outer.Name(v->page);
         ClipFrame(hwnd, v);
         RedrawNow(hwnd);
-        WaitForSingleObject(media->ready, kMediaWaitMs);
-        if (media->Status().failed) {
-            ShowFailure(hwnd, v);
-            return false;
-        }
-        if (auto picture = media->Take()) Display(hwnd, v, std::move(picture));
-        return true; // otherwise the first frame arrives later
+        return true; // the first frame or a failure arrives as kMediaFrame
     }
 
     if (zipped && IsEmbeddedDocument(name)) {
@@ -4630,13 +4712,9 @@ static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
         if (IsMedia(path)) {
             auto media = std::make_shared<Media>();
             if (!GetFfmpeg().ok || !media->Start(hwnd, path)) return fail();
-            WaitForSingleObject(media->ready, kMediaWaitMs);
-            if (media->Status().failed) return fail();
             v->media = media;
             SetRectEmpty(&v->view);
-            if (auto picture = media->Take()) Display(hwnd, v, std::move(picture));
-            else Redraw(hwnd); // a slow file: its first frame arrives later
-            ShowCounter(hwnd, v);
+            Redraw(hwnd); // the first frame arrives as kMediaFrame
             return TRUE;
         }
         auto session = std::make_shared<Session>();
@@ -4705,6 +4783,10 @@ static void OnMediaFrame(HWND hwnd, Viewer* v)
             if (first) NotifySize(hwnd, v);
         }
         UpdateZoom(v, true);
+        if (first) {
+            ShowCounter(hwnd, v); // the idle time starts with the picture
+            MarkReady();          // older held-key repeats are stale
+        }
         repaint = true;
     }
     if (BarChanged(v, status)) {
