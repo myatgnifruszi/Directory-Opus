@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <atomic>
 #include <deque>
 #include <initializer_list>
 #include <memory>
@@ -56,18 +57,15 @@ static const int kSnapDivisor = 100; // gaps up to 1/100 of the screen are close
 static const double kSeekStep = 5.0; // seconds
 static const DWORD kTurnTimeoutMs = 1000; // longest wait for Opus to load the next file
 static const DWORD kMediaWaitMs = 1500; // longest wait for the first video frame
-static const size_t kCacheMB = 512; // memory for extracted pages
 static const size_t kMaxFileBytes = 256u * 1024 * 1024; // largest single image file
 static const size_t kMaxPsdBytes = 1024u * 1024 * 1024; // largest PSD / PSB file
 static const size_t kMaxPdfBytes = 1024u * 1024 * 1024; // largest PDF inside a ZIP
-static const size_t kPrefetchDocBytes = 64u * 1024 * 1024; // larger PDF / PSD entries wait
 static const size_t kProbePdfBytes = 64u * 1024 * 1024; // largest PDF extracted to identify
-static const size_t kPsdCacheBytes = 768u * 1024 * 1024; // memory for decoded PSD layers
 static const size_t kProbeBytes = 64u * 1024; // first read when probing a file
 static const size_t kMaxPacketBytes = 128u * 1024 * 1024; // demuxed data waiting to decode
 static const long long kMaxPixels = 100000000LL; // largest decoded image
 static const long long kMaxZoomPixels = 32000000LL; // largest rendered PDF page
-static const size_t kKeepFiles = 6; // standalone images kept ready per viewer
+static const int kMaxTile = 8192; // largest texture side used
 static const long long kLastPage = LLONG_MAX; // clamped to the last page
 static const SIZE kAudioSize = { 480, 160 }; // picture size for audio without cover art
 
@@ -75,7 +73,6 @@ static HINSTANCE g_module;
 static const wchar_t kClass[] = L"Viewer";
 static const wchar_t kZoomClass[] = L"ViewerZoom";
 static const UINT kStep = WM_APP + 1; // wParam = jump to an end, lParam = direction
-static const UINT kPrefetch = WM_APP + 2;
 static const UINT kLayersReady = WM_APP + 3; // a PSD has been composited again
 static const UINT kMediaFrame = WM_APP + 4; // a new video frame or playback time
 static const UINT kFit = WM_APP + 5; // make the viewer window cover the screen
@@ -92,6 +89,8 @@ static const GUID kPluginGuid =
     { 0xc4a7d2e1, 0x5b38, 0x4a9c, { 0x9e, 0x64, 0x1f, 0x0b, 0x7a, 0x83, 0xd5, 0x16 } };
 
 typedef std::shared_ptr<std::vector<BYTE>> Bytes;
+typedef std::atomic<bool> StopFlag;
+static const StopFlag kNever{ false }; // for work that is never cancelled
 
 static int Width(const RECT& r) { return r.right - r.left; }
 static int Height(const RECT& r) { return r.bottom - r.top; }
@@ -109,6 +108,11 @@ struct Lock {
     Lock& operator=(const Lock&) = delete;
 };
 
+struct GlobalMutex {
+    CRITICAL_SECTION cs;
+    GlobalMutex() { InitializeCriticalSection(&cs); }
+};
+
 // ================================================================ File types
 
 static bool HasExt(const wchar_t* path, std::initializer_list<const wchar_t*> list)
@@ -120,7 +124,7 @@ static bool HasExt(const wchar_t* path, std::initializer_list<const wchar_t*> li
 static bool IsZip(const wchar_t* path) { return HasExt(path, { L".zip" }); }
 static bool IsPdf(const wchar_t* path) { return HasExt(path, { L".pdf" }); }
 static bool IsPsd(const wchar_t* path) { return HasExt(path, { L".psd", L".psb" }); }
-// Files with pages or layers. They are opened afresh each time and not preloaded.
+// Files with pages or layers.
 static bool IsDocument(const wchar_t* path) { return IsZip(path) || IsPdf(path) || IsPsd(path); }
 // Still and animated image formats the plugin can decode.
 static bool IsSupportedImage(const wchar_t* path)
@@ -152,22 +156,6 @@ static long long ReadStart(const wchar_t* path, std::vector<BYTE>& data, size_t 
     DWORD got = 0;
     if (!ReadFile(file, data.data(), (DWORD)count, &got, nullptr) || got != count) return 0;
     return size.QuadPart;
-}
-
-struct Stamp {
-    ULONGLONG time = 0, size = 0;
-};
-
-static Stamp FileStamp(const wchar_t* path)
-{
-    Stamp s;
-    WIN32_FILE_ATTRIBUTE_DATA a;
-    if (GetFileAttributesExW(path, GetFileExInfoStandard, &a)) {
-        s.time = ((ULONGLONG)a.ftLastWriteTime.dwHighDateTime << 32) |
-                 a.ftLastWriteTime.dwLowDateTime;
-        s.size = ((ULONGLONG)a.nFileSizeHigh << 32) | a.nFileSizeLow;
-    }
-    return s;
 }
 
 // ================================================================ Libraries
@@ -298,26 +286,13 @@ static bool IsMedia(const wchar_t* path)
     return StrStrIW(known.c_str(), wanted.c_str()) != nullptr;
 }
 
-// ================================================================ Skia (sk4d.dll): PNG, GIF, WebP
+// ================================================================ Skia (sk4d.dll): decoding only
 
-// These must match sk_imageinfo_t, sk_samplingoptions_t, sk_rect_t and sk_isize_t.
-struct SkiaInfo {
-    int32_t width, height, colorType, alphaType;
-    void* colorSpace;
-};
-struct SkiaSampling {
-    int32_t maxAnisotropic;
-    bool useCubic;
-    float cubicB, cubicC;
-    int32_t filter, mipmap;
-};
-struct SkiaRect {
-    float left, top, right, bottom;
-};
+// Must match sk_isize_t.
 struct SkiaSize {
     int32_t width, height;
 };
-static const int kSkiaBgra = 6, kSkiaOpaque = 1, kSkiaUnpremul = 3;
+static const int kSkiaBgra = 6, kSkiaUnpremul = 3;
 
 typedef std::unique_ptr<void, void (__cdecl*)(void*)> SkiaPtr;
 
@@ -326,14 +301,6 @@ struct Skia {
     void (__cdecl* codecClose)(void*);
     void (__cdecl* codecSize)(const void*, SkiaSize*);
     bool (__cdecl* codecPixels)(void*, void*, size_t, int, int, void*);
-    void* (__cdecl* pixmapCreate)(const SkiaInfo*, const void*, size_t);
-    void (__cdecl* pixmapDestroy)(void*);
-    void* (__cdecl* imageWrap)(void*, void*, void*);
-    void* (__cdecl* surfaceWrap)(void*, void*, void*, const void*);
-    void* (__cdecl* surfaceCanvas)(void*);
-    void (__cdecl* drawImage)(void*, void*, const SkiaRect*, const SkiaRect*,
-                              const SkiaSampling*, void*, int);
-    void (__cdecl* unref)(void*);
     bool ok = false;
 
     Skia()
@@ -343,15 +310,7 @@ struct Skia {
         Bind(dll, codecClose, "sk4d_codec_destroy");
         Bind(dll, codecSize, "sk4d_codec_get_dimensions");
         Bind(dll, codecPixels, "sk4d_codec_get_pixels");
-        Bind(dll, pixmapCreate, "sk4d_pixmap_create");
-        Bind(dll, pixmapDestroy, "sk4d_pixmap_destroy");
-        Bind(dll, imageWrap, "sk4d_image_make_from_raster");
-        Bind(dll, surfaceWrap, "sk4d_surface_make_raster_direct");
-        Bind(dll, surfaceCanvas, "sk4d_surface_get_canvas");
-        Bind(dll, drawImage, "sk4d_canvas_draw_image_rect");
-        Bind(dll, unref, "sk4d_refcnt_unref");
-        ok = codecOpen && codecClose && codecSize && codecPixels && pixmapCreate &&
-             pixmapDestroy && imageWrap && surfaceWrap && surfaceCanvas && drawImage && unref;
+        ok = codecOpen && codecClose && codecSize && codecPixels;
     }
 };
 
@@ -495,7 +454,6 @@ static void FlattenAlpha(Image& img)
 // The size an image is shown at inside a box: its own size if it already fits,
 // otherwise shrunk until it does, keeping its shape. When one side fills the box and
 // the other misses it only slightly, the sliver is closed so no margin remains.
-// Used for both pre-scaling and drawing, so the two always match exactly.
 static SIZE FitSize(SIZE img, SIZE box)
 {
     if (img.cx <= 0 || img.cy <= 0) return {};
@@ -520,112 +478,6 @@ static SIZE Scaled(double w, double h, double scale)
     return { std::max(1L, (LONG)(w * scale + 0.5)), std::max(1L, (LONG)(h * scale + 0.5)) };
 }
 
-// Scale at which the image completely covers a w x h box.
-static double CoverScale(const Image& img, int w, int h)
-{
-    return std::max((double)w / img.width, (double)h / img.height);
-}
-
-// Fast 2 x 2 average.
-static Image Halve(const Image& src)
-{
-    Image out;
-    if (!out.Allocate(src.width / 2, src.height / 2)) return out;
-    const size_t row = (size_t)src.width * 4;
-    for (int y = 0; y < out.height; ++y) {
-        const BYTE* a = &src.pixels[(size_t)y * 2 * row];
-        const BYTE* b = a + row;
-        BYTE* o = &out.pixels[(size_t)y * out.width * 4];
-        int x = 0;
-#ifdef VIEWER_SSE2
-        const __m128i zero = _mm_setzero_si128(), two = _mm_set1_epi16(2);
-        for (; x + 2 <= out.width; x += 2, a += 16, b += 16, o += 8) {
-            const __m128i ra = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a));
-            const __m128i rb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b));
-            const __m128i lo = _mm_add_epi16(_mm_unpacklo_epi8(ra, zero),
-                                             _mm_unpacklo_epi8(rb, zero));
-            const __m128i hi = _mm_add_epi16(_mm_unpackhi_epi8(ra, zero),
-                                             _mm_unpackhi_epi8(rb, zero));
-            __m128i sum = _mm_add_epi16(_mm_unpacklo_epi64(lo, hi),
-                                        _mm_unpackhi_epi64(lo, hi));
-            sum = _mm_srli_epi16(_mm_add_epi16(sum, two), 2);
-            _mm_storel_epi64(reinterpret_cast<__m128i*>(o), _mm_packus_epi16(sum, zero));
-        }
-#endif
-        for (; x < out.width; ++x, a += 8, b += 8, o += 4)
-            for (int k = 0; k < 4; ++k)
-                o[k] = (BYTE)((a[k] + a[k + 4] + b[k] + b[k + 4] + 2) >> 2);
-    }
-    return out;
-}
-
-// Area-averaging downscale. Requires dst to be no larger than src in either direction.
-// A source pixel is dst.width units wide and a destination pixel src.width units wide
-// (likewise vertically). Column weights are computed once, and the final division is
-// replaced by a fixed-point multiplication.
-static bool Downscale(const Image& src, Image& dst, const volatile bool& stop)
-{
-    struct Span { uint32_t offset, first, second; };
-    const uint64_t sw = src.width, sh = src.height, dw = dst.width, dh = dst.height;
-    const uint64_t total = sw * sh;
-    const uint64_t inverse = ((1ULL << 40) + total / 2) / total;
-
-    std::vector<Span> columns((size_t)sw);
-    uint64_t dx = 0;
-    for (uint64_t sx = 0; sx < sw; ++sx) {
-        const uint64_t begin = sx * dw, end = begin + dw, edge = (dx + 1) * sw;
-        columns[(size_t)sx] = { (uint32_t)(dx * 4), (uint32_t)(std::min(end, edge) - begin),
-                                end > edge ? (uint32_t)(end - edge) : 0u };
-        if (end >= edge) ++dx;
-    }
-
-    std::vector<uint32_t> row((size_t)dw * 4);
-    std::vector<uint64_t> sum((size_t)dw * 4, 0);
-    size_t dy = 0;
-    for (uint64_t sy = 0; sy < sh; ++sy) {
-        if (stop) return false;
-        std::fill(row.begin(), row.end(), 0u);
-        const BYTE* p = &src.pixels[(size_t)(sy * sw * 4)];
-        for (const Span& s : columns) {
-            uint32_t* r = &row[s.offset];
-            for (int k = 0; k < 4; ++k) r[k] += p[k] * s.first;
-            if (s.second)
-                for (int k = 0; k < 4; ++k) r[k + 4] += p[k] * s.second;
-            p += 4;
-        }
-
-        const uint64_t begin = sy * dh, end = begin + dh, edge = (dy + 1) * sh;
-        const uint64_t first = std::min(end, edge) - begin;
-        for (size_t i = 0; i < sum.size(); ++i) sum[i] += row[i] * first;
-        if (end >= edge) {
-            BYTE* out = &dst.pixels[dy++ * (size_t)dw * 4];
-            const uint64_t second = end - edge;
-            for (size_t i = 0; i < sum.size(); ++i) {
-                out[i] = (BYTE)((sum[i] * inverse + (1ULL << 39)) >> 40);
-                sum[i] = row[i] * second;
-            }
-        }
-    }
-    return true;
-}
-
-// Writes a smaller copy of src at exactly the given size, which must not exceed src.
-static bool Resample(const Image& src, SIZE size, Image& out, const volatile bool& stop)
-{
-    Image half;
-    const Image* from = &src;
-    while (!stop && from->width >= size.cx * 2 && from->height >= size.cy * 2) {
-        half = Halve(*from);
-        from = &half;
-    }
-    if (stop) return false;
-    if (from == &half && half.width == size.cx && half.height == size.cy) {
-        out = std::move(half);
-        return true;
-    }
-    return out.Allocate(size.cx, size.cy) && Downscale(*from, out, stop);
-}
-
 // ================================================================ PDF (pdfium.dll)
 
 // These must match the structures in PDFium's public headers.
@@ -636,12 +488,6 @@ struct PdfFileAccess {
 };
 struct PdfSizeF {
     float width, height;
-};
-// FPDF_FORMFILLINFO: a version number followed by optional callbacks, all left empty.
-// Deliberately larger than the real structure.
-struct PdfFormInfo {
-    int version;
-    void* callbacks[64];
 };
 
 struct Pdfium {
@@ -656,13 +502,7 @@ struct Pdfium {
     void (__stdcall* bitmapFill)(void*, int, int, int, int, unsigned long);
     void (__stdcall* bitmapDestroy)(void*);
     void (__stdcall* render)(void*, void*, int, int, int, int, int, int);
-    // Optional: draws the contents of form fields.
-    void* (__stdcall* formInit)(void*, PdfFormInfo*);
-    void (__stdcall* formExit)(void*);
-    void (__stdcall* formDraw)(void*, void*, void*, int, int, int, int, int, int);
-    void (__stdcall* formPageLoaded)(void*, void*);
-    void (__stdcall* formPageClosing)(void*, void*);
-    bool ok = false, forms = false;
+    bool ok = false;
 
     Pdfium()
     {
@@ -678,14 +518,8 @@ struct Pdfium {
         Bind(dll, bitmapFill, "FPDFBitmap_FillRect");
         Bind(dll, bitmapDestroy, "FPDFBitmap_Destroy");
         Bind(dll, render, "FPDF_RenderPageBitmap");
-        Bind(dll, formInit, "FPDFDOC_InitFormFillEnvironment");
-        Bind(dll, formExit, "FPDFDOC_ExitFormFillEnvironment");
-        Bind(dll, formDraw, "FPDF_FFLDraw");
-        Bind(dll, formPageLoaded, "FORM_OnAfterLoadPage");
-        Bind(dll, formPageClosing, "FORM_OnBeforeClosePage");
         ok = init && load && close && pageCount && pageSize && loadPage && closePage &&
              bitmapCreate && bitmapFill && bitmapDestroy && render;
-        forms = formInit && formExit && formDraw && formPageLoaded && formPageClosing;
         if (ok) init();
     }
 };
@@ -699,10 +533,7 @@ static const Pdfium& GetPdfium()
 // PDFium is not thread-safe, so every call into it is made while holding this lock.
 static CRITICAL_SECTION& PdfMutex()
 {
-    static struct Mutex {
-        CRITICAL_SECTION cs;
-        Mutex() { InitializeCriticalSection(&cs); }
-    } mutex;
+    static GlobalMutex mutex;
     return mutex.cs;
 }
 
@@ -712,9 +543,7 @@ struct PdfDocument {
     HANDLE file = INVALID_HANDLE_VALUE;
     Bytes data; // used when opened from memory
     PdfFileAccess access = {};
-    PdfFormInfo formInfo = {};
     void* doc = nullptr;
-    void* form = nullptr;
     int pages = 0;
 
     PdfDocument() = default;
@@ -725,7 +554,6 @@ struct PdfDocument {
     {
         if (doc) {
             Lock lock(PdfMutex());
-            if (form) GetPdfium().formExit(form);
             GetPdfium().close(doc);
         }
         if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
@@ -779,16 +607,12 @@ struct PdfDocument {
         doc = api.load(&access, nullptr);
         if (!doc) return false;
         pages = api.pageCount(doc);
-        if (api.forms) {
-            formInfo.version = 2;
-            form = api.formInit(doc, &formInfo);
-        }
         return pages > 0;
     }
 
     // Pixel size of a page scaled to fit inside the box, or with 'cover' to cover it
-    // (used for zoom detail). Pages are vector art, so small ones are enlarged too,
-    // and every page fills the screen whatever its own size. Returns 0 x 0 on failure.
+    // (used for zoom detail). Pages are vector art, so small ones are enlarged too.
+    // Returns 0 x 0 on failure.
     SIZE PageSize(int index, SIZE box, bool cover, long long maxPixels = kMaxPixels) const
     {
         PdfSizeF points = {};
@@ -805,7 +629,7 @@ struct PdfDocument {
     }
 
     // Renders a page on white at exactly the given size.
-    bool Render(int index, SIZE size, Image& img, const volatile bool& stop) const
+    bool Render(int index, SIZE size, Image& img, const StopFlag& stop) const
     {
         if (!img.Allocate(size.cx, size.cy)) return false;
         const Pdfium& api = GetPdfium();
@@ -814,18 +638,13 @@ struct PdfDocument {
 
         void* page = api.loadPage(doc, index);
         if (!page) return false;
-        if (form) api.formPageLoaded(page, form);
-
         const int w = img.width, h = img.height;
         void* bitmap = api.bitmapCreate(w, h, 4 /* BGRA */, img.pixels.data(), w * 4);
         if (bitmap) {
             api.bitmapFill(bitmap, 0, 0, w, h, 0xFFFFFFFF);
             api.render(bitmap, page, 0, 0, w, h, 0, 0x01 /* annotations */);
-            if (form) api.formDraw(form, bitmap, page, 0, 0, w, h, 0, 0x01);
             api.bitmapDestroy(bitmap);
         }
-
-        if (form) api.formPageClosing(page, form);
         api.closePage(page);
         return bitmap != nullptr;
     }
@@ -981,27 +800,32 @@ static void Compose(Image& dst, const Image& src, int left, int top, bool blend)
 
 // ================================================================ Animation decoder
 
-// Decodes one frame at a time: each is wrapped as a still image for Skia.
+// Decodes one frame at a time: each is wrapped as a still image for Skia. The frame
+// after the one on screen is decoded ahead, so showing it costs only an upload.
 struct AnimPlayer {
     Bytes data;
     AnimInfo info;
     bool webp = false;
     Image composite, saved; // straight alpha; 'saved' is for kRestore
-    Image canvas; // the most recently decoded frame, on white
+    Image scratch; // the single frame being decoded (buffer reused)
+    std::vector<BYTE> file; // single-frame file (buffer reused)
+    Image ready; // the next frame, on white
+    size_t readyIndex = 0;
+    UINT readyDelay = 100;
+    bool hasReady = false;
     size_t next = 0; // index of the next frame to decode
-    UINT delay = 100; // duration of the decoded frame, in milliseconds
+    UINT delay = 100; // duration of frame 0, in milliseconds
 
-    // Parses the file and decodes frame 0. Fails for still images.
-    bool Open(Bytes bytes, const volatile bool& stop)
+    // Parses the file and decodes frame 0 into 'first'. Fails for still images.
+    bool Open(Bytes bytes, Image& first, const StopFlag& stop)
     {
         data = std::move(bytes);
         webp = (*data)[0] == 'R';
         if (webp) ParseWebp(*data, info);
         else ParseGif(*data, info);
-        if (info.frames.size() < 2 || !canvas.Allocate(info.width, info.height))
-            return false;
-        composite = canvas; // zero filled, so transparent
-        return Step(stop);
+        if (info.frames.size() < 2 || !composite.Allocate(info.width, info.height))
+            return false; // a new composite is zero filled, so transparent
+        return Step(first, delay, stop);
     }
 
     void Rewind()
@@ -1010,17 +834,31 @@ struct AnimPlayer {
         next = 0;
     }
 
-    // A complete single-image file holding just this frame.
-    std::vector<BYTE> FrameFile(const AnimFrame& f) const
+    // Decodes the following frame into 'ready', wrapping around at the end.
+    void Prepare(const StopFlag& stop)
+    {
+        hasReady = false;
+        try {
+            if (next >= info.frames.size()) Rewind();
+            if (Step(ready, readyDelay, stop)) {
+                readyIndex = next - 1;
+                hasReady = true;
+            }
+        } catch (...) {
+        }
+    }
+
+    // Builds a complete single-image file holding just this frame.
+    void FrameFile(const AnimFrame& f)
     {
         const BYTE* d = data->data();
-        std::vector<BYTE> out;
-        auto add = [&out](const void* source, size_t count) {
+        file.clear();
+        auto add = [this](const void* source, size_t count) {
             const BYTE* p = static_cast<const BYTE*>(source);
-            out.insert(out.end(), p, p + count);
+            file.insert(file.end(), p, p + count);
         };
-        auto number = [&out](uint32_t value, int bytes) {
-            for (int i = 0; i < bytes; ++i) out.push_back((BYTE)(value >> (8 * i)));
+        auto number = [this](uint32_t value, int bytes) {
+            for (int i = 0; i < bytes; ++i) file.push_back((BYTE)(value >> (8 * i)));
         };
         if (webp) {
             add("RIFF", 4);
@@ -1042,7 +880,6 @@ struct AnimPlayer {
             add(d + f.start + 5, f.length - 5);
             number(0x3B, 1);
         }
-        return out;
     }
 
     void ClearArea(const AnimFrame& f)
@@ -1055,8 +892,8 @@ struct AnimPlayer {
                    (size_t)w * 4);
     }
 
-    // Decodes frame 'next' into the canvas.
-    bool Step(const volatile bool& stop)
+    // Decodes frame 'next' onto the composite and writes the result, on white, to 'out'.
+    bool Step(Image& out, UINT& duration, const StopFlag& stop)
     {
         if (stop || next >= info.frames.size()) return false;
         if (next) {
@@ -1066,14 +903,13 @@ struct AnimPlayer {
         }
         const AnimFrame& f = info.frames[next];
         if (f.dispose == kRestore) saved = composite;
-        const std::vector<BYTE> file = FrameFile(f);
-        Image image;
-        if (!DecodeStill(file.data(), file.size(), image)) return false;
-        Compose(composite, image, f.x, f.y, f.blend);
+        FrameFile(f);
+        if (!DecodeStill(file.data(), file.size(), scratch)) return false;
+        Compose(composite, scratch, f.x, f.y, f.blend);
         // Like web browsers, treat very short delays as 100 ms.
-        delay = f.delay > 10 ? f.delay : 100u;
-        canvas = composite;
-        FlattenAlpha(canvas);
+        duration = f.delay > 10 ? f.delay : 100u;
+        out = composite;
+        FlattenAlpha(out);
         ++next;
         return !stop;
     }
@@ -1081,42 +917,298 @@ struct AnimPlayer {
 
 // ================================================================ Pictures
 
+// Identifies pixel contents, so textures are uploaded only when something changed.
+static uint64_t NextRevision()
+{
+    static std::atomic<uint64_t> revision{ 0 };
+    return ++revision;
+}
+
 struct Picture {
-    Image full; // no larger than zoom needs; frame 0 of an animation
-    Image fit; // copy scaled to the view; empty if not needed
-    SIZE source = {}; // true image size
+    Image full; // the pixels as decoded; the current frame of an animation
+    SIZE source = {}; // true display size
     std::shared_ptr<AnimPlayer> anim; // set for animations only
     uint32_t loops = 0; // 0 = forever
-    bool video = false; // a video frame, already converted at the wanted size
-    bool gif = false; // bilinear filtering in the normal view (never in zoom)
-    bool skia = false; // PNG, GIF or WebP: stretched by Skia
-
-    bool Animated() const { return anim != nullptr; }
+    int rotation = 0; // degrees clockwise, applied by the GPU
+    uint64_t revision = NextRevision();
 };
 
-// Zoom shows an image at the size that covers the screen, so more pixels than that
-// are never seen. Dropping them here lets zoom copy pixels 1:1.
-static void CapToScreen(Picture& pic, SIZE screen, const volatile bool& stop)
+// ================================================================ SDL2 (codec\SDL2.dll)
+
+struct SdlWindow;
+struct SdlRenderer;
+struct SdlTexture;
+struct SdlRect { int x, y, w, h; };
+struct SdlPoint { int x, y; };
+struct SdlRendererInfo {
+    const char* name;
+    uint32_t flags, formatCount, formats[16];
+    int maxWidth, maxHeight;
+};
+static const uint32_t kSdlInitVideo = 0x20;
+static const uint32_t kSdlAccelerated = 0x02;
+static const uint32_t kSdlArgb8888 = 0x16362004;
+static const int kSdlStreaming = 1;
+static const int kSdlBlendNone = 0, kSdlBlendAlpha = 1;
+
+struct Sdl {
+    void (__cdecl* setMainReady)();
+    int (__cdecl* setHint)(const char*, const char*);
+    int (__cdecl* init)(uint32_t);
+    void (__cdecl* quit)(uint32_t);
+    void (__cdecl* flushEvents)(uint32_t, uint32_t);
+    SdlWindow* (__cdecl* createWindowFrom)(const void*);
+    void (__cdecl* destroyWindow)(SdlWindow*);
+    SdlRenderer* (__cdecl* createRenderer)(SdlWindow*, int, uint32_t);
+    void (__cdecl* destroyRenderer)(SdlRenderer*);
+    int (__cdecl* rendererInfo)(SdlRenderer*, SdlRendererInfo*);
+    SdlTexture* (__cdecl* createTexture)(SdlRenderer*, uint32_t, int, int, int);
+    void (__cdecl* destroyTexture)(SdlTexture*);
+    int (__cdecl* updateTexture)(SdlTexture*, const SdlRect*, const void*, int);
+    int (__cdecl* textureBlend)(SdlTexture*, int);
+    int (__cdecl* drawColor)(SdlRenderer*, uint8_t, uint8_t, uint8_t, uint8_t);
+    int (__cdecl* clear)(SdlRenderer*);
+    int (__cdecl* copy)(SdlRenderer*, SdlTexture*, const SdlRect*, const SdlRect*);
+    int (__cdecl* copyEx)(SdlRenderer*, SdlTexture*, const SdlRect*, const SdlRect*,
+                          double, const SdlPoint*, int);
+    void (__cdecl* present)(SdlRenderer*);
+    bool ok = false;
+
+    Sdl()
+    {
+        HMODULE dll = LoadLocal(L"SDL2.dll");
+        Bind(dll, setMainReady, "SDL_SetMainReady");
+        Bind(dll, setHint, "SDL_SetHint");
+        Bind(dll, init, "SDL_InitSubSystem");
+        Bind(dll, quit, "SDL_QuitSubSystem");
+        Bind(dll, flushEvents, "SDL_FlushEvents");
+        Bind(dll, createWindowFrom, "SDL_CreateWindowFrom");
+        Bind(dll, destroyWindow, "SDL_DestroyWindow");
+        Bind(dll, createRenderer, "SDL_CreateRenderer");
+        Bind(dll, destroyRenderer, "SDL_DestroyRenderer");
+        Bind(dll, rendererInfo, "SDL_GetRendererInfo");
+        Bind(dll, createTexture, "SDL_CreateTexture");
+        Bind(dll, destroyTexture, "SDL_DestroyTexture");
+        Bind(dll, updateTexture, "SDL_UpdateTexture");
+        Bind(dll, textureBlend, "SDL_SetTextureBlendMode");
+        Bind(dll, drawColor, "SDL_SetRenderDrawColor");
+        Bind(dll, clear, "SDL_RenderClear");
+        Bind(dll, copy, "SDL_RenderCopy");
+        Bind(dll, copyEx, "SDL_RenderCopyEx");
+        Bind(dll, present, "SDL_RenderPresent");
+        ok = setMainReady && setHint && init && quit && flushEvents && createWindowFrom &&
+             destroyWindow && createRenderer && destroyRenderer && rendererInfo &&
+             createTexture && destroyTexture && updateTexture && textureBlend &&
+             drawColor && clear && copy && copyEx && present;
+    }
+};
+
+static const Sdl& GetSdl()
 {
-    if (pic.Animated()) return;
-    const double scale = CoverScale(pic.full, screen.cx, screen.cy);
-    if (scale >= 1.0) return;
-    Image out;
-    if (Resample(pic.full, Scaled(pic.full.width, pic.full.height, scale), out, stop))
-        pic.full = std::move(out);
+    static Sdl sdl;
+    return sdl;
 }
 
-// Builds the copy that is drawn 1:1 in a view of the given box size.
-static void Shrink(Picture& pic, SIZE box, const volatile bool& stop)
+// SDL's global state is shared by every viewer thread, so calls are serialized.
+static CRITICAL_SECTION& SdlMutex()
 {
-    pic.fit = Image();
-    if (pic.Animated() || pic.video) return; // drawn from the full frames
-    const SIZE size = FitSize(pic.source, box);
-    if (size.cx > pic.full.width || size.cy > pic.full.height ||
-        (size.cx == pic.full.width && size.cy == pic.full.height))
-        return;
-    if (!Resample(pic.full, size, pic.fit, stop)) pic.fit = Image();
+    static GlobalMutex mutex;
+    return mutex.cs;
 }
+
+// Reference counted by SDL: one start and one stop per viewer window.
+static bool SdlStart()
+{
+    const Sdl& sdl = GetSdl();
+    if (!sdl.ok) return false;
+    Lock lock(SdlMutex());
+    sdl.setMainReady();
+    sdl.setHint("SDL_VIDEO_ALLOW_SCREENSAVER", "1");
+    if (sdl.init(kSdlInitVideo) != 0) return false;
+    sdl.setHint("SDL_RENDER_SCALE_QUALITY", "1"); // bilinear, on the GPU
+    return true;
+}
+
+static void SdlStop()
+{
+    Lock lock(SdlMutex());
+    GetSdl().quit(kSdlInitVideo);
+}
+
+// An image on the GPU. Images larger than the texture limit are split into tiles.
+struct ImageTexture {
+    struct Tile {
+        SdlTexture* texture;
+        SdlRect area;
+    };
+    std::vector<Tile> tiles;
+    int width = 0, height = 0;
+    uint64_t revision = 0;
+
+    ImageTexture() = default;
+    ImageTexture(const ImageTexture&) = delete;
+    ImageTexture& operator=(const ImageTexture&) = delete;
+    ~ImageTexture() { Reset(); }
+
+    void Reset()
+    {
+        if (!tiles.empty()) {
+            Lock lock(SdlMutex());
+            for (const Tile& t : tiles) GetSdl().destroyTexture(t.texture);
+            tiles.clear();
+        }
+        width = height = 0;
+        revision = 0;
+    }
+
+    // Call with SdlMutex held.
+    bool Upload(SdlRenderer* renderer, int limit, const Picture& pic)
+    {
+        const Sdl& sdl = GetSdl();
+        const Image& img = pic.full;
+        if (pic.revision == revision) return true;
+        if (img.width != width || img.height != height) {
+            Reset();
+            tiles.reserve((size_t)((img.width + limit - 1) / limit) *
+                          (size_t)((img.height + limit - 1) / limit));
+            for (int y = 0; y < img.height; y += limit) {
+                for (int x = 0; x < img.width; x += limit) {
+                    const SdlRect area = { x, y, std::min(limit, img.width - x),
+                                           std::min(limit, img.height - y) };
+                    SdlTexture* texture = sdl.createTexture(
+                        renderer, kSdlArgb8888, kSdlStreaming, area.w, area.h);
+                    if (!texture) {
+                        Reset();
+                        return false;
+                    }
+                    sdl.textureBlend(texture, kSdlBlendNone);
+                    tiles.push_back({ texture, area });
+                }
+            }
+            width = img.width;
+            height = img.height;
+        }
+        for (const Tile& t : tiles)
+            sdl.updateTexture(t.texture, nullptr,
+                              &img.pixels[((size_t)t.area.y * img.width + t.area.x) * 4],
+                              img.width * 4);
+        revision = pic.revision;
+        return true;
+    }
+
+    // Draws into 'dst' (the box after rotation). Call with SdlMutex held.
+    void Draw(SdlRenderer* renderer, const RECT& dst, int rotation) const
+    {
+        const Sdl& sdl = GetSdl();
+        RECT flat = dst; // the box before rotation
+        if (rotation == 90 || rotation == 270) {
+            const LONG w = Width(dst), h = Height(dst);
+            flat.left = dst.left + (w - h) / 2;
+            flat.top = dst.top + (h - w) / 2;
+            flat.right = flat.left + h;
+            flat.bottom = flat.top + w;
+        }
+        for (const Tile& t : tiles) {
+            const int x0 = flat.left + MulDiv(t.area.x, Width(flat), width);
+            const int y0 = flat.top + MulDiv(t.area.y, Height(flat), height);
+            const int x1 = flat.left + MulDiv(t.area.x + t.area.w, Width(flat), width);
+            const int y1 = flat.top + MulDiv(t.area.y + t.area.h, Height(flat), height);
+            const SdlRect to = { x0, y0, x1 - x0, y1 - y0 };
+            if (!rotation) {
+                sdl.copy(renderer, t.texture, nullptr, &to);
+            } else {
+                const SdlPoint center = { (int)(flat.left + flat.right) / 2 - x0,
+                                          (int)(flat.top + flat.bottom) / 2 - y0 };
+                sdl.copyEx(renderer, t.texture, nullptr, &to, rotation, &center, 0);
+            }
+        }
+    }
+};
+
+// An accelerated renderer attached to one of our windows.
+struct Surface {
+    HWND window = nullptr;
+    SdlWindow* handle = nullptr;
+    SdlRenderer* renderer = nullptr;
+    SIZE size = {};
+    int limit = 4096;
+    ImageTexture frame;
+    SdlTexture* ui = nullptr;
+    SIZE uiSize = {};
+
+    Surface() = default;
+    Surface(const Surface&) = delete;
+    Surface& operator=(const Surface&) = delete;
+    ~Surface() { Reset(); }
+
+    void DropUi()
+    {
+        if (ui) {
+            Lock lock(SdlMutex());
+            GetSdl().destroyTexture(ui);
+            ui = nullptr;
+        }
+        uiSize = {};
+    }
+
+    void Reset()
+    {
+        if (!handle) return;
+        const Sdl& sdl = GetSdl();
+        Lock lock(SdlMutex());
+        frame.Reset();
+        DropUi();
+        if (renderer) sdl.destroyRenderer(renderer);
+        renderer = nullptr;
+        // Some SDL versions hide a foreign window when releasing it.
+        const bool visible = (GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE) != 0;
+        sdl.destroyWindow(handle);
+        handle = nullptr;
+        if (visible && !(GetWindowLongPtrW(window, GWL_STYLE) & WS_VISIBLE))
+            ShowWindow(window, SW_SHOWNA);
+        sdl.flushEvents(0, 0xFFFF);
+        size = {};
+    }
+
+    // Creates the renderer, or recreates it after the window changed size.
+    bool Prepare(HWND hwnd, bool& created)
+    {
+        created = false;
+        RECT rc = {};
+        GetClientRect(hwnd, &rc);
+        if (IsRectEmpty(&rc)) return false;
+        if (renderer && window == hwnd && size.cx == rc.right && size.cy == rc.bottom)
+            return true;
+        Reset();
+        const Sdl& sdl = GetSdl();
+        Lock lock(SdlMutex());
+        window = hwnd;
+        const LONG_PTR proc = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        handle = sdl.createWindowFrom(hwnd);
+        if (!handle) return false;
+        // Direct3D only: other drivers would try to recreate the foreign window.
+        for (const char* driver : { "direct3d", "direct3d11" }) {
+            sdl.setHint("SDL_RENDER_DRIVER", driver);
+            renderer = sdl.createRenderer(handle, -1, kSdlAccelerated);
+            if (renderer) break;
+        }
+        // SDL subclassed the window. Our procedure takes it back, so SDL never touches
+        // input or focus; size changes are handled by recreating the renderer.
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, proc);
+        sdl.flushEvents(0, 0xFFFF);
+        if (!renderer) {
+            Reset();
+            return false;
+        }
+        SdlRendererInfo info = {};
+        limit = 4096;
+        if (sdl.rendererInfo(renderer, &info) == 0 && info.maxWidth > 0 && info.maxHeight > 0)
+            limit = std::min({ info.maxWidth, info.maxHeight, kMaxTile });
+        size = { rc.right, rc.bottom };
+        created = true;
+        return true;
+    }
+};
 
 // ================================================================ PSD (psd_sdk.dll)
 
@@ -1320,8 +1412,8 @@ struct PsdPatch {
     Image image;
 };
 
-// One open PSD or PSB. Used by the session thread only, except for 'layers' and
-// 'children', which never change after loading.
+// One open PSD or PSB. 'layers' and 'children' never change after loading. All other
+// work is done by one thread at a time.
 struct PsdDocument {
     Bytes data; // borrowed by the handle until closed
     void* handle = nullptr;
@@ -1329,8 +1421,6 @@ struct PsdDocument {
     bool merged = false; // the file holds a flattened image
     std::vector<PsdLayer> layers; // bottom to top
     std::vector<std::vector<int>> children; // [0] = root, [i + 1] = group i
-    std::vector<std::shared_ptr<PsdPatch>> patches;
-    size_t cached = 0;
     double scale = 1.0; // canvas to output
     SIZE out = {};
 
@@ -1343,6 +1433,7 @@ struct PsdDocument {
     bool Load(const wchar_t* path, SIZE screen)
     {
         const PsdApi& api = GetPsd();
+        if (!api.ok) return false;
         if (!data) {
             data = std::make_shared<std::vector<BYTE>>();
             const long long total = ReadStart(path, *data, kMaxPsdBytes);
@@ -1362,7 +1453,6 @@ struct PsdDocument {
 
         layers.resize(info.layerCount);
         children.resize((size_t)info.layerCount + 1);
-        patches.resize(info.layerCount);
         for (uint32_t i = 0; i < info.layerCount; ++i) {
             PsdLayer& layer = layers[i];
             if (!api.layerInfo(handle, i, &layer.info)) return false;
@@ -1449,65 +1539,63 @@ struct PsdDocument {
         return Coverage(masks, (int)((x + 0.5) / scale), (int)((y + 0.5) / scale));
     }
 
-    // Decodes a layer once: cropped to the canvas, masked, and scaled to the output.
-    // Returns null for layers without pixels, such as adjustment layers.
-    std::shared_ptr<PsdPatch> Patch(int i, const volatile bool& stop)
+    // Decodes a layer: cropped to the canvas, masked, and sampled to the output size
+    // by nearest neighbor. Fails for layers without pixels, such as adjustment layers.
+    bool Patch(int i, PsdPatch& patch, const StopFlag& stop) const
     {
-        if (patches[i]) return patches[i];
         const PsdLayerInfo& n = layers[i].info;
         const long long w = (long long)n.right - n.left, h = (long long)n.bottom - n.top;
         const RECT canvas = { 0, 0, width, height };
         const RECT bounds = { n.left, n.top, n.right, n.bottom };
         RECT crop;
-        if (!SizeAllowed(w, h) || !IntersectRect(&crop, &canvas, &bounds)) return nullptr;
+        if (stop || !SizeAllowed(w, h) || !IntersectRect(&crop, &canvas, &bounds))
+            return false;
 
         size_t need = 0;
-        Image whole, cropped;
-        if (!GetPsd().layerWork(handle, i, &need) || !whole.Allocate(w, h)) return nullptr;
+        Image whole;
+        if (!GetPsd().layerWork(handle, i, &need) || !whole.Allocate(w, h)) return false;
         std::vector<uint8_t> work(need);
         if (!GetPsd().layer(handle, i, whole.pixels.data(), whole.pixels.size(),
                             (size_t)w * 4, work.data(), work.size(), nullptr, nullptr))
-            return nullptr;
+            return false;
 
         const std::vector<PsdMask> masks = Masks(i);
-        if (!cropped.Allocate(Width(crop), Height(crop))) return nullptr;
-        for (int y = crop.top; y < crop.bottom; ++y) {
-            if (stop) return nullptr;
-            const BYTE* s = &whole.pixels[((size_t)(y - n.top) * (size_t)w +
-                                           (size_t)(crop.left - n.left)) * 4];
-            BYTE* d = &cropped.pixels[(size_t)(y - crop.top) * cropped.width * 4];
-            for (int x = crop.left; x < crop.right; ++x, s += 4, d += 4) {
+        patch.x = (int)(crop.left * scale + 0.5);
+        patch.y = (int)(crop.top * scale + 0.5);
+        if (!patch.image.Allocate(
+                std::max(1, (int)(crop.right * scale + 0.5) - patch.x),
+                std::max(1, (int)(crop.bottom * scale + 0.5) - patch.y)))
+            return false;
+
+        std::vector<int> columns((size_t)patch.image.width);
+        for (int x = 0; x < patch.image.width; ++x)
+            columns[x] = std::clamp((int)((patch.x + x + 0.5) / scale),
+                                    (int)crop.left, (int)crop.right - 1);
+        BYTE* d = patch.image.pixels.data();
+        for (int y = 0; y < patch.image.height; ++y) {
+            if (stop) return false;
+            const int cy = std::clamp((int)((patch.y + y + 0.5) / scale),
+                                      (int)crop.top, (int)crop.bottom - 1);
+            const BYTE* row = &whole.pixels[(size_t)(cy - n.top) * (size_t)w * 4];
+            for (int x = 0; x < patch.image.width; ++x, d += 4) {
+                const int cx = columns[x];
+                const BYTE* s = row + (size_t)(cx - n.left) * 4;
                 unsigned a = s[3];
-                if (!masks.empty()) a = Div255(a * Coverage(masks, x, y));
+                if (!masks.empty()) a = Div255(a * Coverage(masks, cx, cy));
                 for (int k = 0; k < 3; ++k) d[k] = (BYTE)Div255(s[k] * a);
                 d[3] = (BYTE)a;
             }
         }
-
-        auto patch = std::make_shared<PsdPatch>();
-        patch->x = (int)(crop.left * scale + 0.5);
-        patch->y = (int)(crop.top * scale + 0.5);
-        const SIZE size = {
-            std::max(1L, (LONG)((int)(crop.right * scale + 0.5) - patch->x)),
-            std::max(1L, (LONG)((int)(crop.bottom * scale + 0.5) - patch->y)) };
-        if (size.cx == cropped.width && size.cy == cropped.height)
-            patch->image = std::move(cropped);
-        else if (!Resample(cropped, size, patch->image, stop))
-            return nullptr;
-
-        if (cached + patch->image.pixels.size() <= kPsdCacheBytes) {
-            cached += patch->image.pixels.size();
-            patches[i] = patch;
-        }
-        return patch;
+        return true;
     }
 
     // Draws a single (non-group) layer, if it has pixels.
     void DrawLayer(int i, Image& into, uint32_t mode, unsigned opacity, bool atop,
-                   const volatile bool& stop)
+                   const StopFlag& stop) const
     {
-        if (auto patch = Patch(i, stop))
-            BlendOnto(into, patch->image, patch->x, patch->y, mode, opacity, atop);
+        PsdPatch patch;
+        if (Patch(i, patch, stop))
+            BlendOnto(into, patch.image, patch.x, patch.y, mode, opacity, atop);
     }
 
     // Mixes 'changed' into 'canvas' by opacity and masks. Used for pass-through groups
@@ -1531,7 +1619,7 @@ struct PsdDocument {
 
     // Draws one layer or group by itself into a transparent, canvas-sized image.
     bool Isolate(int i, Image& into, unsigned opacity, const std::vector<char>& visible,
-                 const volatile bool& stop)
+                 const StopFlag& stop) const
     {
         if (!into.Allocate(out.cx, out.cy)) return false;
         if (!layers[i].Group()) {
@@ -1553,7 +1641,7 @@ struct PsdDocument {
     }
 
     bool RenderGroup(int parent, Image& canvas, const std::vector<char>& visible,
-                     const volatile bool& stop)
+                     const StopFlag& stop) const
     {
         const std::vector<int>& list = children[(size_t)(parent + 1)];
         for (size_t j = 0; j < list.size();) {
@@ -1611,7 +1699,7 @@ struct PsdDocument {
 
     // With the saved visibility, the file's own flattened image is used, which is
     // exactly what Photoshop showed. Otherwise the layers are composited here.
-    bool Render(const std::vector<char>& visible, Image& img, const volatile bool& stop)
+    bool Render(const std::vector<char>& visible, Image& img, const StopFlag& stop) const
     {
         const PsdApi& api = GetPsd();
         size_t need = 0;
@@ -1628,7 +1716,15 @@ struct PsdDocument {
                     img = std::move(whole);
                     return true;
                 }
-                return Resample(whole, out, img, stop);
+                if (!img.Allocate(out.cx, out.cy)) return false;
+                BYTE* d = img.pixels.data();
+                for (int y = 0; y < img.height; ++y) {
+                    const size_t sy = (size_t)((long long)y * height / img.height);
+                    const BYTE* row = &whole.pixels[sy * width * 4];
+                    for (int x = 0; x < img.width; ++x, d += 4)
+                        memcpy(d, row + (size_t)((long long)x * width / img.width) * 4, 4);
+                }
+                return !stop;
             }
         }
         if (layers.empty()) return false;
@@ -1667,8 +1763,8 @@ static JpegPtr ReadJpegHeader(const std::vector<BYTE>& data, int& w, int& h, int
     return tj;
 }
 
-// Decodes at 1/2, 1/4 or 1/8 size if that still covers the screen, so the same
-// pixels serve both normal viewing and zoom.
+// The JPEG decoder itself can produce 1/2, 1/4 or 1/8 size, which saves memory and
+// time. This is used only while the result still covers the screen.
 static bool DecodeJpeg(const std::vector<BYTE>& data, Image& img, SIZE screen, SIZE& source)
 {
     const Codecs& c = GetCodecs();
@@ -1709,14 +1805,12 @@ static bool DecodeJpeg(const std::vector<BYTE>& data, Image& img, SIZE screen, S
 }
 
 // GIF and WebP, still or animated.
-static bool DecodeGifOrWebp(const Bytes& data, Picture& pic, bool webp,
-                            const volatile bool& stop)
+static bool DecodeGifOrWebp(const Bytes& data, Picture& pic, const StopFlag& stop)
 {
-    pic.gif = !webp;
     auto player = std::make_shared<AnimPlayer>();
-    if (player->Open(data, stop)) {
+    if (player->Open(data, pic.full, stop)) {
+        player->Prepare(stop);
         pic.loops = player->info.loops;
-        pic.full = player->canvas;
         pic.anim = player;
         return !stop;
     }
@@ -1780,7 +1874,7 @@ static bool IsJxlData(const BYTE* d)
     return (d[0] == 0xFF && d[1] == 0x0A) || memcmp(d, "\0\0\0\x0CJXL ", 8) == 0;
 }
 
-static bool Decode(const Bytes& bytes, Picture& pic, SIZE screen, const volatile bool& stop)
+static bool Decode(const Bytes& bytes, Picture& pic, SIZE screen, const StopFlag& stop)
 {
     const std::vector<BYTE>& data = *bytes;
     if (stop || data.size() < 12) return false;
@@ -1791,15 +1885,10 @@ static bool Decode(const Bytes& bytes, Picture& pic, SIZE screen, const volatile
     bool ok = false;
     const bool webp = memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0;
     if (webp || memcmp(d, "GIF8", 4) == 0) {
-        pic.skia = true;
-        ok = DecodeGifOrWebp(bytes, pic, webp, stop); // flattens each frame itself
+        ok = DecodeGifOrWebp(bytes, pic, stop); // flattens each frame itself
     } else {
-        if (memcmp(d, "\x89PNG", 4) == 0) {
-            pic.skia = true;
-            ok = DecodeStill(d, data.size(), pic.full);
-        } else if (IsJxlData(d)) {
-            ok = DecodeJxl(data, pic.full);
-        }
+        if (memcmp(d, "\x89PNG", 4) == 0) ok = DecodeStill(d, data.size(), pic.full);
+        else if (IsJxlData(d)) ok = DecodeJxl(data, pic.full);
         if (ok) FlattenAlpha(pic.full);
     }
     if (ok) pic.source = { pic.full.width, pic.full.height };
@@ -1952,6 +2041,9 @@ struct Archive {
     IInArchive_* handler = nullptr;
     std::vector<Entry> pages;
 
+    Archive() = default;
+    Archive(const Archive&) = delete;
+    Archive& operator=(const Archive&) = delete;
     ~Archive()
     {
         if (handler) {
@@ -2005,12 +2097,51 @@ struct Archive {
     }
 };
 
+// Extracts a single entry into memory.
+struct EntryExtractor : ExtractCallback {
+    UINT32 target;
+    MemoryStream* out;
+    bool ok = false;
+
+    explicit EntryExtractor(UINT32 index) : target(index), out(new MemoryStream) {}
+    ~EntryExtractor() override { out->Release(); }
+    STDMETHODIMP GetStream(UINT32 index, ISeqOutStream** stream, INT32 mode) override
+    {
+        *stream = nullptr;
+        if (mode == 0 && index == target) {
+            out->AddRef();
+            *stream = out;
+        }
+        return S_OK;
+    }
+    STDMETHODIMP SetOperationResult(INT32 result) override
+    {
+        ok = result == 0;
+        return S_OK;
+    }
+};
+
+// 'data' receives whatever was extracted, even when the limit cut it short.
+static bool ExtractEntry(Archive& archive, const Entry& entry, size_t limit,
+                         std::vector<BYTE>& data)
+{
+    EntryExtractor* callback = new EntryExtractor(entry.index);
+    callback->out->limit = limit;
+    try { callback->out->data.reserve((size_t)std::min<UINT64>(entry.size, limit)); }
+    catch (...) {}
+    UINT32 index = entry.index;
+    const bool ok = archive.handler->Extract(&index, 1, 0, callback) == S_OK && callback->ok;
+    data = std::move(callback->out->data);
+    callback->Release();
+    return ok && !data.empty();
+}
+
 // ================================================================ Archive entry to file
 
 struct FileWriter : ComObject<ISeqOutStream> {
     HANDLE file;
-    const volatile bool& stop;
-    FileWriter(HANDLE target, const volatile bool& cancel) : file(target), stop(cancel) {}
+    const StopFlag& stop;
+    FileWriter(HANDLE target, const StopFlag& cancel) : file(target), stop(cancel) {}
     bool Supports(REFIID iid) override { return iid == IID_SeqOutStream; }
     STDMETHODIMP Write(const void* src, UINT32 size, UINT32* processed) override
     {
@@ -2025,10 +2156,10 @@ struct FileWriter : ComObject<ISeqOutStream> {
 struct FileExtractor : ExtractCallback {
     UINT32 target;
     HANDLE file;
-    const volatile bool& stop;
+    const StopFlag& stop;
     bool writing = false, ok = false;
 
-    FileExtractor(UINT32 index, HANDLE out, const volatile bool& cancel)
+    FileExtractor(UINT32 index, HANDLE out, const StopFlag& cancel)
         : target(index), file(out), stop(cancel) {}
     STDMETHODIMP SetCompleted(const UINT64*) override { return stop ? E_ABORT : S_OK; }
     STDMETHODIMP GetStream(UINT32 index, ISeqOutStream** stream, INT32 mode) override
@@ -2050,7 +2181,7 @@ struct FileExtractor : ExtractCallback {
 };
 
 // Extracts one entry to a temporary file that Windows deletes when it is closed.
-static HANDLE ExtractToTemp(const wchar_t* zip, UINT32 index, const volatile bool& stop)
+static HANDLE ExtractToTemp(const wchar_t* zip, UINT32 index, const StopFlag& stop)
 {
     wchar_t folder[MAX_PATH + 1] = {}, name[MAX_PATH] = {};
     const DWORD length = GetTempPathW(MAX_PATH, folder);
@@ -2079,24 +2210,6 @@ static HANDLE ExtractToTemp(const wchar_t* zip, UINT32 index, const volatile boo
 }
 
 // ================================================================ Dimension probe
-
-// Extracts a single entry into memory, without needing a Session.
-struct ProbeExtractor : ExtractCallback {
-    UINT32 target;
-    MemoryStream* out;
-
-    explicit ProbeExtractor(UINT32 index) : target(index), out(new MemoryStream) {}
-    ~ProbeExtractor() override { out->Release(); }
-    STDMETHODIMP GetStream(UINT32 index, ISeqOutStream** stream, INT32 mode) override
-    {
-        *stream = nullptr;
-        if (mode == 0 && index == target) {
-            out->AddRef();
-            *stream = out;
-        }
-        return S_OK;
-    }
-};
 
 static bool ProbeJxl(const std::vector<BYTE>& data, long long& w, long long& h)
 {
@@ -2165,12 +2278,9 @@ static bool ProbeDimensions(Archive& archive, SIZE screen, SIZE& size)
     // A PDF has to be extracted completely, so large ones are not identified.
     if (pdf && first.size > kProbePdfBytes) return false;
 
-    UINT32 index = first.index;
-    ProbeExtractor* callback = new ProbeExtractor(index);
-    callback->out->limit = pdf ? kProbePdfBytes : kProbeBytes; // images need the header only
-    archive.handler->Extract(&index, 1, 0, callback);
-    auto data = std::make_shared<std::vector<BYTE>>(std::move(callback->out->data));
-    callback->Release();
+    auto data = std::make_shared<std::vector<BYTE>>();
+    // Images need the header only.
+    ExtractEntry(archive, first, pdf ? kProbePdfBytes : kProbeBytes, *data);
     if (!pdf) return ProbeData(*data, size);
 
     PdfDocument document;
@@ -2191,56 +2301,52 @@ static bool ProbeFile(const wchar_t* path, SIZE& size)
            ReadStart(path, data, kMaxFileBytes) > 0 && ProbeData(data, size);
 }
 
-// ================================================================ Background loading
-
-struct Slot {
-    Bytes bytes;
-    std::shared_ptr<Picture> picture;
-    bool busy = false, failed = false;
-    bool embedded = false; // a PDF or PSD inside a ZIP: extracted here, not decoded
-    bool streamed = false; // audio or video inside a ZIP: handled by Media
-    bool onDemand = false; // too large to extract before it is needed
-};
+// ================================================================ Sessions
 
 // One open file (a ZIP archive, a PDF, a PSD or a standalone image), or one PDF or
-// PSD held in memory after extraction from a ZIP.
+// PSD held in memory after extraction from a ZIP. Pages are decoded when asked for,
+// on the window thread. A worker thread exists only once a PSD layer is toggled.
 struct Session {
     Archive archive; // used for ZIP files only
     std::shared_ptr<PdfDocument> pdf; // used for PDF files only
     std::shared_ptr<PsdDocument> psd; // used for PSD files only
-    std::vector<char> wanted; // PSD layer visibility asked for
-    uint32_t serial = 0; // counts visibility changes
-    HWND notify = nullptr; // told when a PSD has been composited again
     std::wstring path, single; // full path and file name
-    Stamp stamp;
-    std::vector<Slot> slots;
+    SIZE screen = {};
+    size_t pages = 1;
+
+    // PSD recompositing
     CRITICAL_SECTION cs;
     CONDITION_VARIABLE cv;
-    std::vector<HANDLE> threads;
-    size_t want = 0, stored = 0;
-    int dir = 1;
-    SIZE box = { 1, 1 }, screen = {};
-    bool aborted = false, delivered = false; // extract thread only
-    volatile bool stop = false;
+    HANDLE thread = nullptr;
+    std::vector<char> wanted; // layer visibility asked for (guarded by cs)
+    std::shared_ptr<Picture> latest; // newest composite (guarded by cs)
+    bool dirty = false; // guarded by cs
+    HWND notify = nullptr;
+    StopFlag stop{ false };
 
     Session()
     {
         InitializeCriticalSection(&cs);
         InitializeConditionVariable(&cv);
     }
+    Session(const Session&) = delete;
+    Session& operator=(const Session&) = delete;
     ~Session()
     {
         Cancel();
-        for (HANDLE t : threads) {
-            WaitForSingleObject(t, INFINITE);
-            CloseHandle(t);
+        if (thread) {
+            WaitForSingleObject(thread, INFINITE);
+            CloseHandle(thread);
         }
         DeleteCriticalSection(&cs);
     }
 
     bool Paged() const { return pdf || !archive.pages.empty(); }
-    void Wake() { WakeAllConditionVariable(&cv); }
-    void Sleep() { SleepConditionVariableCS(&cv, &cs, INFINITE); } // cs must be held
+
+    const std::wstring& Name(size_t page) const
+    {
+        return archive.pages.empty() ? single : archive.pages[page].name;
+    }
 
     void Cancel() // does not wait
     {
@@ -2248,26 +2354,88 @@ struct Session {
             Lock lock(cs);
             stop = true;
         }
-        Wake();
+        WakeAllConditionVariable(&cv);
     }
 
-    bool Done() const
+    bool Done() const { return !thread || WaitForSingleObject(thread, 0) == WAIT_OBJECT_0; }
+
+    bool Open(const wchar_t* file, SIZE monitor)
     {
-        return std::all_of(threads.begin(), threads.end(), [](HANDLE t) {
-            return WaitForSingleObject(t, 0) == WAIT_OBJECT_0;
-        });
+        path = file;
+        single = PathFindFileNameW(file);
+        screen = monitor;
+        if (IsPdf(file)) {
+            pdf = std::make_shared<PdfDocument>();
+            if (!pdf->Open(file)) return false;
+            pages = (size_t)pdf->pages;
+        } else if (IsPsd(file)) {
+            if (!GetPsd().ok) return false;
+            psd = std::make_shared<PsdDocument>();
+        } else if (IsZip(file)) {
+            if (!archive.Open(file)) return false;
+            pages = archive.pages.size();
+        } else if (!IsSupportedImage(file)) {
+            return false;
+        }
+        return true;
     }
 
-    bool Ready()
+    // Opens a PDF or PSD held in memory.
+    bool OpenEmbedded(const std::wstring& name, Bytes bytes, SIZE monitor)
     {
-        Lock lock(cs);
-        return slots[want].picture || slots[want].failed;
+        path = single = name;
+        screen = monitor;
+        if (IsPdf(name.c_str())) {
+            pdf = std::make_shared<PdfDocument>();
+            if (!pdf->OpenMemory(std::move(bytes))) return false;
+            pages = (size_t)pdf->pages;
+        } else if (IsPsd(name.c_str()) && GetPsd().ok) {
+            psd = std::make_shared<PsdDocument>();
+            psd->data = std::move(bytes);
+        } else {
+            return false;
+        }
+        return true;
     }
 
-    void SetBox(SIZE size)
+    // The encoded bytes of an image or an embedded document; null on failure.
+    Bytes Read(size_t page)
     {
-        Lock lock(cs);
-        box = { std::max(1L, size.cx), std::max(1L, size.cy) };
+        auto data = std::make_shared<std::vector<BYTE>>();
+        if (archive.pages.empty()) {
+            const long long total = ReadStart(path.c_str(), *data, kMaxFileBytes);
+            if (total <= 0 || total > (long long)kMaxFileBytes) return nullptr;
+        } else {
+            const Entry& e = archive.pages[page];
+            if (!ExtractEntry(archive, e, EntryLimit(e.name.c_str()), *data))
+                return nullptr;
+        }
+        return data;
+    }
+
+    // Decodes one page; null on any failure.
+    std::shared_ptr<Picture> LoadPage(size_t page)
+    {
+        try {
+            auto pic = std::make_shared<Picture>();
+            if (psd) {
+                if (!psd->handle && !psd->Load(path.c_str(), screen)) return nullptr;
+                if (!psd->Render(psd->Defaults(), pic->full, stop)) return nullptr;
+                pic->source = { psd->width, psd->height };
+            } else if (pdf) {
+                pic->source = pdf->PageSize((int)page, screen, false);
+                if (!pdf->Render((int)page,
+                                 pdf->PageSize((int)page, screen, true, kMaxZoomPixels),
+                                 pic->full, stop))
+                    return nullptr;
+            } else {
+                const Bytes bytes = Read(page);
+                if (!bytes || !Decode(bytes, *pic, screen, stop)) return nullptr;
+            }
+            return pic;
+        } catch (...) {
+            return nullptr;
+        }
     }
 
     void SetVisibility(HWND window, const std::vector<char>& visible)
@@ -2276,362 +2444,54 @@ struct Session {
             Lock lock(cs);
             wanted = visible;
             notify = window;
-            ++serial;
+            dirty = true;
         }
-        Wake();
+        if (!thread) thread = CreateThread(nullptr, 0, Run, this, 0, nullptr);
+        WakeAllConditionVariable(&cv);
     }
 
-    std::shared_ptr<Picture> Latest()
+    std::shared_ptr<Picture> Take()
     {
         Lock lock(cs);
-        return slots[want].picture;
+        return std::move(latest);
     }
 
-    // Window: one page behind and two ahead, in the browsing direction.
-    bool Near(size_t p) const
-    {
-        const long long delta = ((long long)p - (long long)want) * dir;
-        return (unsigned long long)(delta + 1) <= 3; // -1 .. 2
-    }
-
-    // First page of the window, most urgent first, that matches; slots.size() if none.
-    template <class Pred>
-    size_t FirstInWindow(Pred pred) const
-    {
-        for (int step : { 0, 1, 2, -1 }) {
-            size_t p = want + (size_t)(step * dir); // out of range values wrap
-            if (p < slots.size() && pred(slots[p])) return p;
-        }
-        return slots.size();
-    }
-
-    const std::wstring& Name(size_t page) const
-    {
-        return archive.pages.empty() ? single : archive.pages[page].name;
-    }
-
-    void Deliver(size_t page, std::vector<BYTE>& data, bool ok)
-    {
-        {
-            Lock lock(cs);
-            delivered = true;
-            Slot& s = slots[page];
-            if (!ok || data.empty()) {
-                s.failed = true;
-            } else if (!s.bytes && (stored + data.size() <= (kCacheMB << 20) || Near(page))) {
-                stored += data.size();
-                s.bytes = std::make_shared<std::vector<BYTE>>(std::move(data));
-            }
-        }
-        Wake();
-    }
-
-    template <void (Session::*Loop)()>
     static DWORD WINAPI Run(void* p)
     {
-        (static_cast<Session*>(p)->*Loop)();
+        static_cast<Session*>(p)->Composite();
         return 0;
     }
 
-    bool Start(LPTHREAD_START_ROUTINE routine)
+    void Composite()
     {
-        HANDLE t = CreateThread(nullptr, 0, routine, this, 0, nullptr);
-        if (!t) return false;
-        threads.push_back(t);
-        return true;
-    }
-
-    // Starts the threads. Standalone files are read in the background too.
-    bool Open(const wchar_t* file, SIZE view, SIZE monitor)
-    {
-        path = file;
-        stamp = FileStamp(file);
-        const bool zip = IsZip(file);
-        if (IsPdf(file)) {
-            pdf = std::make_shared<PdfDocument>();
-            if (!pdf->Open(file)) return false;
-        } else if (IsPsd(file)) {
-            if (!GetPsd().ok) return false;
-            psd = std::make_shared<PsdDocument>();
-        } else if (zip ? !archive.Open(file) : !IsSupportedImage(file)) {
-            return false;
-        }
-        single = PathFindFileNameW(file);
-        GetCodecs();
-        SetBox(view);
-        screen = monitor;
-        slots.resize(pdf ? (size_t)pdf->pages : zip ? archive.pages.size() : 1);
-        for (size_t i = 0; i < archive.pages.size(); ++i) {
-            const Entry& e = archive.pages[i];
-            slots[i].embedded = IsEmbeddedDocument(e.name.c_str());
-            slots[i].streamed = IsMedia(e.name.c_str());
-            slots[i].onDemand = slots[i].embedded && e.size > kPrefetchDocBytes;
-        }
-
-        // PDFium renders one page at a time, so a single thread is enough.
-        if (pdf) return Start(Run<&Session::PageLoop>);
-        if (psd) return Start(Run<&Session::PsdLoop>);
-
-        int decoders = 1;
-        if (zip) {
-            SYSTEM_INFO si;
-            GetSystemInfo(&si);
-            decoders = std::clamp((int)si.dwNumberOfProcessors - 1, 1, 3);
-        }
-        if (!Start(Run<&Session::ExtractLoop>)) return false;
-        for (int i = 0; i < decoders; ++i)
-            if (!Start(Run<&Session::PageLoop>)) return false;
-        return true;
-    }
-
-    // Opens a PDF or PSD held in memory, beginning at page 'start' (clamped).
-    bool OpenEmbedded(const std::wstring& name, Bytes bytes, SIZE view, SIZE monitor,
-                      long long start, int direction)
-    {
-        path = single = name;
-        if (IsPdf(name.c_str())) {
-            pdf = std::make_shared<PdfDocument>();
-            if (!pdf->OpenMemory(std::move(bytes))) return false;
-        } else if (IsPsd(name.c_str()) && GetPsd().ok) {
-            psd = std::make_shared<PsdDocument>();
-            psd->data = std::move(bytes);
-        } else {
-            return false;
-        }
-        SetBox(view);
-        screen = monitor;
-        slots.resize(pdf ? (size_t)pdf->pages : 1);
-        want = (size_t)std::clamp(start, 0LL, (long long)slots.size() - 1);
-        dir = direction;
-        return Start(pdf ? Run<&Session::PageLoop> : Run<&Session::PsdLoop>);
-    }
-
-    void Request(size_t page)
-    {
-        {
-            Lock lock(cs);
-            if (page != want) dir = page > want ? 1 : -1;
-            want = page;
-            for (size_t i = 0; i < slots.size(); ++i) {
-                if (Near(i)) continue;
-                Slot& s = slots[i];
-                s.picture.reset();
-                // Documents are never decoded here, so their bytes are released here.
-                if (s.embedded && s.bytes && stored > (kCacheMB << 20)) {
-                    stored -= s.bytes->size();
-                    s.bytes.reset();
-                }
-            }
-        }
-        Wake();
-    }
-
-    // Blocks until the page's picture or bytes exist. Returns null if it failed.
-    template <class T>
-    std::shared_ptr<T> WaitFor(size_t page, std::shared_ptr<T> Slot::* field)
-    {
-        Lock lock(cs);
-        while (!(slots[page].*field) && !slots[page].failed) Sleep();
-        return slots[page].*field;
-    }
-
-    // Builds a picture and its view-sized copy; null on any failure.
-    template <class Fill>
-    std::shared_ptr<Picture> MakePicture(SIZE view, Fill fill) const
-    {
-        try {
-            auto picture = std::make_shared<Picture>();
-            if (!fill(*picture)) return nullptr;
-            Shrink(*picture, view, stop);
-            return picture;
-        } catch (...) {
-            return nullptr;
-        }
-    }
-
-    void Extract(size_t page);
-    void ExtractLoop();
-    void PageLoop();
-    void PsdLoop();
-};
-
-struct Extractor : ExtractCallback {
-    Session* session;
-    UINT32 target;
-    size_t page;
-    size_t limit;
-    UINT64 expected;
-    MemoryStream* out = nullptr;
-
-    Extractor(Session* s, const Entry& e, size_t p)
-        : session(s), target(e.index), page(p), limit(EntryLimit(e.name.c_str())),
-          expected(e.size) {}
-    ~Extractor() override { if (out) out->Release(); }
-    STDMETHODIMP SetCompleted(const UINT64*) override
-    {
-        bool wanted;
-        {
-            Lock lock(session->cs);
-            wanted = session->Near(page);
-        }
-        if (!wanted) session->aborted = true; // the user has moved on
-        return session->stop || !wanted ? E_ABORT : S_OK;
-    }
-    STDMETHODIMP GetStream(UINT32 index, ISeqOutStream** stream, INT32 mode) override
-    {
-        *stream = nullptr;
-        if (session->stop) return E_ABORT;
-        if (mode == 0 && index == target && !out) {
-            out = new MemoryStream;
-            out->limit = limit;
-            // Avoids repeated reallocation of large entries.
-            try { out->data.reserve((size_t)std::min<UINT64>(expected, limit)); }
-            catch (...) {}
-            out->AddRef();
-            *stream = out;
-        }
-        return S_OK;
-    }
-    STDMETHODIMP SetOperationResult(INT32 result) override
-    {
-        if (out) {
-            if (!session->aborted) session->Deliver(page, out->data, result == 0);
-            out->Release();
-            out = nullptr;
-        }
-        return S_OK;
-    }
-};
-
-void Session::Extract(size_t page)
-{
-    if (archive.pages.empty()) {
-        std::vector<BYTE> data;
-        const long long total = ReadStart(path.c_str(), data, kMaxFileBytes);
-        Deliver(page, data, total > 0 && total <= (long long)kMaxFileBytes);
-        return;
-    }
-    UINT32 index = archive.pages[page].index;
-    Extractor* callback = new Extractor(this, archive.pages[page], page);
-    archive.handler->Extract(&index, 1, 0, callback);
-    callback->Release();
-}
-
-void Session::ExtractLoop()
-{
-    for (;;) {
-        size_t page;
-        EnterCriticalSection(&cs);
         for (;;) {
-            if (stop) {
-                LeaveCriticalSection(&cs);
-                return;
+            std::vector<char> visible;
+            HWND target;
+            {
+                Lock lock(cs);
+                while (!stop && !dirty) SleepConditionVariableCS(&cv, &cs, INFINITE);
+                if (stop) return;
+                dirty = false;
+                target = notify;
+                try { visible = wanted; } catch (...) { continue; }
             }
-            page = FirstInWindow([this](const Slot& s) {
-                return !s.bytes && !s.picture && !s.failed && !s.streamed &&
-                       (!s.onDemand || &s == &slots[want]);
-            });
-            if (page < slots.size()) break;
-            Sleep();
-        }
-        LeaveCriticalSection(&cs);
-
-        aborted = delivered = false;
-        try { Extract(page); } catch (...) {} // marked as failed below
-
-        {
-            Lock lock(cs);
-            if (!stop && !aborted && !delivered && Near(page)) slots[page].failed = true;
-        }
-        Wake();
-    }
-}
-
-// Decodes extracted images, or renders PDF pages detailed enough to cover the monitor.
-void Session::PageLoop()
-{
-    EnterCriticalSection(&cs);
-    while (!stop) {
-        const size_t page = FirstInWindow([this](const Slot& s) {
-            return !s.picture && !s.failed && (pdf || (!s.embedded && s.bytes && !s.busy));
-        });
-        if (page == slots.size()) {
-            Sleep();
-            continue;
-        }
-        slots[page].busy = true;
-        const Bytes bytes = slots[page].bytes; // null for PDF pages
-        const SIZE view = box;
-        LeaveCriticalSection(&cs);
-
-        std::shared_ptr<Picture> picture = MakePicture(view, [&](Picture& pic) {
-            if (pdf) {
-                pic.source = pdf->PageSize((int)page, screen, false);
-                return pdf->Render((int)page,
-                                   pdf->PageSize((int)page, screen, true, kMaxZoomPixels),
-                                   pic.full, stop);
+            std::shared_ptr<Picture> pic;
+            try {
+                pic = std::make_shared<Picture>();
+                if (!psd->Render(visible, pic->full, stop)) pic.reset();
+                else pic->source = { psd->width, psd->height };
+            } catch (...) {
+                pic.reset();
             }
-            if (!Decode(bytes, pic, screen, stop)) return false;
-            CapToScreen(pic, screen, stop);
-            return true;
-        });
-
-        EnterCriticalSection(&cs);
-        slots[page].busy = false;
-        if (!picture) slots[page].failed = true;
-        else if (Near(page)) slots[page].picture = picture;
-        if (stored > (kCacheMB << 20) && slots[page].bytes) {
-            stored -= slots[page].bytes->size();
-            slots[page].bytes.reset();
+            if (!pic) continue;
+            {
+                Lock lock(cs);
+                latest = std::move(pic);
+            }
+            PostMessageW(target, kLayersReady, 0, 0);
         }
-        Wake();
     }
-    LeaveCriticalSection(&cs);
-}
-
-// Loads the PSD, then composites it again whenever layer visibility changes.
-void Session::PsdLoop()
-{
-    bool loaded = false, first = true;
-    std::vector<char> visible;
-    try {
-        loaded = psd->Load(path.c_str(), screen);
-        if (loaded) visible = psd->Defaults();
-    } catch (...) {
-        loaded = false;
-    }
-
-    uint32_t done = 0;
-    EnterCriticalSection(&cs);
-    while (!stop) {
-        if (!first && serial == done) {
-            Sleep();
-            continue;
-        }
-        const uint32_t current = serial;
-        const SIZE view = box;
-        const HWND target = notify;
-        if (!first) {
-            try { visible = wanted; } catch (...) {} // copied while locked
-        }
-        LeaveCriticalSection(&cs);
-
-        std::shared_ptr<Picture> picture = MakePicture(view, [&](Picture& pic) {
-            if (!loaded || !psd->Render(visible, pic.full, stop)) return false;
-            pic.source = { psd->width, psd->height };
-            return true;
-        });
-
-        EnterCriticalSection(&cs);
-        if (picture) slots[0].picture = picture;
-        else if (first) slots[0].failed = true;
-        done = current;
-        first = false;
-        Wake();
-        if (picture && target) PostMessageW(target, kLayersReady, 0, 0);
-    }
-    LeaveCriticalSection(&cs);
-}
+};
 
 // ================================================================ Media playback
 
@@ -2663,15 +2523,14 @@ struct Media {
 
     CRITICAL_SECTION cs;
     HANDLE thread = nullptr, wake = nullptr, ready = nullptr;
-    volatile bool stop = false;
+    StopFlag stop{ false };
     HWND window = nullptr;
     std::wstring path;
     long long entry = -1; // index inside a ZIP, or -1 for a plain file
 
     // Shared with the window thread, guarded by cs
     std::shared_ptr<Picture> latest;
-    SIZE box = { 1, 1 };
-    bool redo = false, paused = false, posted = false;
+    bool paused = false, posted = false;
     bool failed = false, ended = false, hasVideo = false;
     double seekTo = -1, position = 0, duration = 0;
 
@@ -2689,6 +2548,7 @@ struct Media {
     AVFrame* work = nullptr;
     AVFrame* pending = nullptr; // next video frame, waiting for its time
     AVFrame* last = nullptr; // frame on screen
+    std::shared_ptr<Picture> pool[3]; // frame buffers, reused when no longer shown
     std::deque<AVPacket*> vq, aq;
     size_t queuedBytes = 0;
     HWAVEOUT out = nullptr;
@@ -2697,7 +2557,7 @@ struct Media {
     double start = 0, audioBase = 0, wallBase = 0, wallStart = 0;
     double pendingTime = 0, skip = 0;
     bool fileEof = false, vEof = false, aEof = false, audioStarted = false;
-    bool havePending = false, haveLast = false, showNext = true, running = true;
+    bool havePending = false, showNext = true, running = true;
 
     Media()
     {
@@ -2722,11 +2582,10 @@ struct Media {
 
     // ---- Window thread
 
-    bool Start(HWND hwnd, const wchar_t* source, SIZE view)
+    bool Start(HWND hwnd, const wchar_t* source)
     {
         window = hwnd;
         path = source;
-        box = view;
         thread = CreateThread(nullptr, 0, Run, this, 0, nullptr);
         return thread != nullptr;
     }
@@ -2738,16 +2597,6 @@ struct Media {
     }
 
     bool Done() const { return !thread || WaitForSingleObject(thread, 0) == WAIT_OBJECT_0; }
-
-    void SetTarget(SIZE size)
-    {
-        {
-            Lock lock(cs);
-            box = { std::max(1L, size.cx), std::max(1L, size.cy) };
-            redo = true;
-        }
-        SetEvent(wake);
-    }
 
     // Returns true if playback is now paused.
     bool TogglePause()
@@ -2915,16 +2764,17 @@ struct Media {
             hasVideo = vdec != nullptr;
         }
 
+        bool haveArt = false;
         if (vdec && still) { // cover art: decode its single picture now
             f.avcodec_send_packet(vdec, &format->streams[vi]->attached_pic);
             f.avcodec_send_packet(vdec, nullptr);
             if (f.avcodec_receive_frame(vdec, last) == 0) {
-                haveLast = true;
+                haveArt = true;
                 Present();
             }
             vEof = true;
         }
-        if (!vdec || (still && !haveLast)) Placeholder();
+        if (!vdec || (still && !haveArt)) Placeholder();
         wallStart = Now();
         return true;
     }
@@ -2954,16 +2804,24 @@ struct Media {
         Publish(std::move(picture));
     }
 
-    // Converts the frame in 'last' at the size of the view. Zoom reuses the result.
+    // A frame buffer that neither the window nor 'latest' is holding.
+    std::shared_ptr<Picture> Recycle()
+    {
+        for (auto& p : pool) {
+            if (!p) p = std::make_shared<Picture>();
+            if (p.use_count() == 1) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                p->revision = NextRevision();
+                return p;
+            }
+        }
+        return std::make_shared<Picture>();
+    }
+
+    // Converts the frame in 'last' to BGRA at its own size. The GPU scales and rotates.
     void Present()
     {
         const Ffmpeg& f = GetFfmpeg();
-        SIZE view;
-        {
-            Lock lock(cs);
-            view = box;
-            redo = false;
-        }
         const int fw = last->width, fh = last->height;
         if (fw <= 0 || fh <= 0) return;
         SIZE source = { fw, fh };
@@ -2971,16 +2829,14 @@ struct Media {
             f.av_guess_sample_aspect_ratio(format, format->streams[vi], last);
         if (sar.num > 0 && sar.den > 0)
             source.cx = std::max(1L, (LONG)((long long)fw * sar.num / sar.den));
-        const bool turned = rotation == 90 || rotation == 270;
-        if (turned) std::swap(source.cx, source.cy);
+        if (rotation == 90 || rotation == 270) std::swap(source.cx, source.cy);
 
-        const SIZE size = FitSize(source, view);
-        Image raw;
-        if (!raw.Allocate(turned ? size.cy : size.cx, turned ? size.cx : size.cy)) return;
-
+        std::shared_ptr<Picture> picture = Recycle();
+        Image& img = picture->full;
+        if (!img.Allocate(fw, fh)) return;
         sws = f.sws_getCachedContext(sws, fw, fh, (AVPixelFormat)last->format,
-                                     raw.width, raw.height, AV_PIX_FMT_BGRA,
-                                     SWS_BILINEAR, nullptr, nullptr, nullptr);
+                                     fw, fh, AV_PIX_FMT_BGRA,
+                                     SWS_POINT, nullptr, nullptr, nullptr);
         if (!sws) return;
         int space = SWS_CS_DEFAULT;
         if (last->colorspace == AVCOL_SPC_BT2020_NCL) space = SWS_CS_BT2020;
@@ -2991,29 +2847,11 @@ struct Media {
                                    last->color_range == AVCOL_RANGE_JPEG,
                                    f.sws_getCoefficients(SWS_CS_DEFAULT), 1,
                                    0, 1 << 16, 1 << 16);
-        uint8_t* data[4] = { raw.pixels.data(), nullptr, nullptr, nullptr };
-        int stride[4] = { raw.width * 4, 0, 0, 0 };
+        uint8_t* data[4] = { img.pixels.data(), nullptr, nullptr, nullptr };
+        int stride[4] = { fw * 4, 0, 0, 0 };
         f.sws_scale(sws, last->data, last->linesize, 0, fh, data, stride);
-
-        auto picture = std::make_shared<Picture>();
         picture->source = source;
-        picture->video = true;
-        if (!rotation) {
-            picture->full = std::move(raw);
-        } else {
-            Image& img = picture->full;
-            if (!img.Allocate(size.cx, size.cy)) return;
-            for (int y = 0; y < img.height; ++y) {
-                for (int x = 0; x < img.width; ++x) {
-                    int sx, sy;
-                    if (rotation == 90) { sx = y; sy = raw.height - 1 - x; }
-                    else if (rotation == 270) { sx = raw.width - 1 - y; sy = x; }
-                    else { sx = raw.width - 1 - x; sy = raw.height - 1 - y; }
-                    memcpy(&img.pixels[((size_t)y * img.width + x) * 4],
-                           &raw.pixels[((size_t)sy * raw.width + sx) * 4], 4);
-                }
-            }
-        }
+        picture->rotation = rotation;
         Publish(std::move(picture));
     }
 
@@ -3221,23 +3059,15 @@ struct Media {
 
         while (!stop) {
             double target;
-            bool pause, again;
+            bool pause;
             {
                 Lock lock(cs);
                 target = seekTo;
                 seekTo = -1;
                 pause = paused;
-                again = redo;
             }
             SetRunning(!pause);
             if (target >= 0) Seek(target);
-            if (again) {
-                if (haveLast) Present();
-                else {
-                    Lock lock(cs);
-                    redo = false;
-                }
-            }
             Reclaim();
             bool busy = false;
 
@@ -3279,7 +3109,6 @@ struct Media {
                 f.av_frame_unref(last);
                 f.av_frame_move_ref(last, pending);
                 havePending = false;
-                haveLast = true;
                 // Skip conversion of late frames, but never of all of them.
                 if (showNext || pendingTime > clock - 0.1 || ++dropped > 4) {
                     Present();
@@ -3344,6 +3173,7 @@ struct Media {
                 f.avio_context_free(&io);
             }
         }
+        for (auto& p : pool) p.reset();
         if (file != INVALID_HANDLE_VALUE) CloseHandle(file); // deletes a temporary file
         file = INVALID_HANDLE_VALUE;
     }
@@ -3396,13 +3226,6 @@ static bool ProbeMedia(const wchar_t* path, SIZE& size)
 
 // ================================================================ Viewer
 
-// The image files of one folder, in name order.
-struct Listing {
-    std::wstring folder;
-    ULONGLONG time = 0;
-    std::vector<std::wstring> names;
-};
-
 // One line of the layers panel.
 struct PanelRow {
     int layer; // -1 for the header
@@ -3418,16 +3241,13 @@ enum MediaAction { kPause, kLoop, kMute, kActions };
 struct Viewer {
     std::shared_ptr<Session> session; // the current file
     std::shared_ptr<Session> inner; // the PDF or PSD open inside the current ZIP
-    std::vector<std::shared_ptr<Session>> cache; // recent and preloaded images
     std::vector<std::shared_ptr<Session>> retired; // cancelled, threads finishing
     std::shared_ptr<Media> media; // the current audio or video
     std::vector<std::shared_ptr<Media>> retiredMedia;
-    Listing listing;
     std::shared_ptr<Picture> shown;
     SIZE size = {}, told = {}; // current image size; last size sent to Opus
     size_t page = 0; // page of the file, or entry of the ZIP
     size_t sub = 0; // page of the PDF inside a ZIP
-    int dir = 1; // browsing direction
     bool pending = false; // a step is posted but not yet handled
     std::wstring message;
     int wheel = 0;
@@ -3437,13 +3257,25 @@ struct Viewer {
     HHOOK keys = nullptr; // keyboard interception
     HHOOK closing = nullptr; // sees the frame being closed or hidden
 
+    // Rendering
+    bool sdl = false; // this window holds an SDL reference
+    bool rendering = false; // guards against re-entry from window messages
+    Surface main, overlay; // viewer window and zoom window
+    HDC uiDc = nullptr; // offscreen UI bitmap, present only while UI is visible
+    HBITMAP uiDib = nullptr;
+    HGDIOBJ uiOld = nullptr;
+    BYTE* uiBits = nullptr;
+    SIZE uiSize = {};
+    std::vector<RECT> boxes; // areas of the UI bitmap in use
+    bool uiDirty = true;
+    std::wstring barKey; // media bar contents last drawn
+
     // The Opus frame while it covers the screen, and how to restore it
     HWND root = nullptr;
     LONG_PTR style = 0, exStyle = 0;
     WINDOWPLACEMENT placement = {};
     bool fitting = false;
 
-    size_t frame = 0; // current animation frame
     uint32_t played = 0; // completed animation loops
     ULONGLONG due = 0; // when the current frame should end
 
@@ -3474,13 +3306,6 @@ struct Viewer {
 // The session that produces the picture on screen.
 static Session* Doc(const Viewer* v) { return v->inner ? v->inner.get() : v->session.get(); }
 
-// The pixels for zooming. Requires v->shown.
-static const Image& Current(const Viewer* v)
-{
-    const Picture& pic = *v->shown;
-    return v->frame && pic.anim ? pic.anim->canvas : pic.full;
-}
-
 static Viewer* ViewerData(HWND hwnd)
 {
     return hwnd ? reinterpret_cast<Viewer*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA)) : nullptr;
@@ -3492,7 +3317,20 @@ static HWND ZoomOwner(HWND zoom)
     return reinterpret_cast<HWND>(GetWindowLongPtrW(zoom, GWLP_USERDATA));
 }
 
-static void Redraw(HWND hwnd) { InvalidateRect(hwnd, nullptr, FALSE); }
+// Repaint of the media only; the UI texture is kept.
+static void Repaint(HWND hwnd) { InvalidateRect(hwnd, nullptr, FALSE); }
+static void RepaintNow(HWND hwnd)
+{
+    Repaint(hwnd);
+    UpdateWindow(hwnd);
+}
+
+// Repaint after the UI state or layout has changed.
+static void Redraw(HWND hwnd)
+{
+    if (Viewer* v = ViewerData(hwnd)) v->uiDirty = true;
+    Repaint(hwnd);
+}
 static void RedrawNow(HWND hwnd)
 {
     Redraw(hwnd);
@@ -3641,22 +3479,7 @@ static void RestoreFrame(Viewer* v)
     v->root = nullptr;
 }
 
-// The area pages are pre-scaled for: the client area, or the monitor if still empty.
-static SIZE Box(HWND hwnd)
-{
-    RECT rc = {};
-    GetClientRect(hwnd, &rc);
-    if (IsRectEmpty(&rc)) return ScreenSize(hwnd);
-    return { Width(rc), Height(rc) };
-}
-
-// Tells the video converter how large its frames should be. Zoom never changes this.
-static void MediaTarget(HWND hwnd, Viewer* v)
-{
-    if (v->media) v->media->SetTarget(Box(hwnd));
-}
-
-// ================================================================ Drawing
+// ================================================================ Layout
 
 // The visible part of the window, which also holds the overlays: the media itself,
 // or a small strip for a message without media.
@@ -3700,168 +3523,25 @@ static void ClipFrame(HWND hwnd, const Viewer* v)
         DeleteObject(region); // on success Windows owns it
 }
 
-// Recalculates the fitted image box, and rescales the copy if the size has changed.
+// Recalculates the fitted image box.
 static void LockView(HWND hwnd, Viewer* v)
 {
     SetRectEmpty(&v->view);
+    v->uiDirty = true;
     RECT area = {};
     GetClientRect(hwnd, &area);
-    if (!v->shown || IsRectEmpty(&area)) {
-        ClipFrame(hwnd, v);
-        return;
-    }
-
-    Picture& pic = *v->shown;
-    const SIZE box = { Width(area), Height(area) };
-    const SIZE s = FitSize(pic.source, box);
-    const LONG x = (box.cx - s.cx) / 2;
-    const LONG y = (box.cy - s.cy) / 2;
-    v->view = { x, y, x + s.cx, y + s.cy };
-
-    if ((s.cx != pic.full.width || s.cy != pic.full.height) &&
-        (s.cx != pic.fit.width || s.cy != pic.fit.height)) {
-        const volatile bool never = false;
-        try { Shrink(pic, box, never); } catch (...) { pic.fit = Image(); }
+    if (v->shown && !IsRectEmpty(&area)) {
+        const SIZE box = { Width(area), Height(area) };
+        const SIZE s = FitSize(v->shown->source, box);
+        const LONG x = (box.cx - s.cx) / 2;
+        const LONG y = (box.cy - s.cy) / 2;
+        v->view = { x, y, x + s.cx, y + s.cy };
     }
     ClipFrame(hwnd, v);
 }
 
-static BITMAPINFO DibInfo(int width, int height)
-{
-    BITMAPINFO bi = {};
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = width;
-    bi.bmiHeader.biHeight = -height; // top-down
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    return bi;
-}
-
-// Stretches an opaque image with Skia. Only the part inside the clip box is computed.
-static bool DrawSkia(HDC dc, const Image& img, const RECT& dst, bool linear)
-{
-    const Skia& sk = GetSkia();
-    RECT clip = {}, part = {};
-    Image out;
-    if (!sk.ok || GetClipBox(dc, &clip) == ERROR || !IntersectRect(&part, &clip, &dst) ||
-        !out.Allocate(Width(part), Height(part)))
-        return false;
-
-    const SkiaInfo from = { img.width, img.height, kSkiaBgra, kSkiaOpaque, nullptr };
-    const SkiaInfo to = { out.width, out.height, kSkiaBgra, kSkiaOpaque, nullptr };
-    // The pixel maps are declared first, so they outlive the image and surface.
-    const SkiaPtr input(sk.pixmapCreate(&from, img.pixels.data(), (size_t)img.width * 4),
-                        sk.pixmapDestroy);
-    const SkiaPtr output(sk.pixmapCreate(&to, out.pixels.data(), (size_t)out.width * 4),
-                         sk.pixmapDestroy);
-    if (!input || !output) return false;
-    const SkiaPtr image(sk.imageWrap(input.get(), nullptr, nullptr), sk.unref);
-    const SkiaPtr surface(sk.surfaceWrap(output.get(), nullptr, nullptr, nullptr), sk.unref);
-    if (!image || !surface) return false;
-
-    const SkiaRect all = { 0, 0, (float)img.width, (float)img.height };
-    const SkiaRect place = { (float)(dst.left - part.left), (float)(dst.top - part.top),
-                             (float)(dst.right - part.left),
-                             (float)(dst.bottom - part.top) };
-    const SkiaSampling sampling = { 0, false, 0, 0, linear ? 1 : 0, 0 };
-    sk.drawImage(sk.surfaceCanvas(surface.get()), image.get(), &all, &place, &sampling,
-                 nullptr, 1 /* fast source constraint */);
-
-    const BITMAPINFO bi = DibInfo(out.width, out.height);
-    SetDIBitsToDevice(dc, part.left, part.top, out.width, out.height, 0, 0, 0, out.height,
-                      out.pixels.data(), &bi, DIB_RGB_COLORS);
-    return true;
-}
-
-// An image of the right size is copied 1:1, which is much faster than stretching.
-// 'fast' trades scaling quality for speed during animation playback and zoom.
-static void Draw(HDC dc, const Image& img, const RECT& dst, bool fast, bool bilinear,
-                 bool skia)
-{
-    BITMAPINFO bi = DibInfo(img.width, img.height);
-    const int w = Width(dst), h = Height(dst);
-    if (w == img.width && h == img.height) {
-        SetDIBitsToDevice(dc, dst.left, dst.top, w, h, 0, 0, 0, h,
-                          img.pixels.data(), &bi, DIB_RGB_COLORS);
-        return;
-    }
-    if (skia && DrawSkia(dc, img, dst, bilinear || !fast)) return;
-    SetStretchBltMode(dc, fast ? COLORONCOLOR : HALFTONE);
-    SetBrushOrgEx(dc, 0, 0, nullptr);
-    StretchDIBits(dc, dst.left, dst.top, w, h, 0, 0, img.width, img.height,
-                  img.pixels.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
-}
-
-typedef BOOL(WINAPI* AlphaBlendFn)(HDC, int, int, int, int, HDC, int, int, int, int,
-                                   BLENDFUNCTION);
-
-// Loaded at run time, so msimg32 is not needed on the linker command line.
-static AlphaBlendFn GetAlphaBlend()
-{
-    static const AlphaBlendFn blend = [] {
-        AlphaBlendFn fn;
-        Bind(LoadLibraryExW(L"msimg32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32),
-             fn, "AlphaBlend");
-        return fn;
-    }();
-    return blend;
-}
-
-// Darkens an area with 50% transparent black.
-static void ShadeRect(HDC dc, const RECT& box)
-{
-    const AlphaBlendFn blend = GetAlphaBlend();
-    bool done = false;
-
-    if (blend) {
-        HDC source = CreateCompatibleDC(dc);
-        BITMAPINFO bi = DibInfo(1, 1);
-        void* bits = nullptr;
-        HBITMAP pixel = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        if (source && pixel && bits) {
-            *static_cast<DWORD*>(bits) = 0; // black
-            HGDIOBJ old = SelectObject(source, pixel);
-            const BLENDFUNCTION mode = { AC_SRC_OVER, 0, 128, 0 };
-            done = blend(dc, box.left, box.top, Width(box), Height(box),
-                         source, 0, 0, 1, 1, mode) != FALSE;
-            SelectObject(source, old);
-        }
-        if (pixel) DeleteObject(pixel);
-        if (source) DeleteDC(source);
-    }
-    // Fallback keeps the text readable if blending is unavailable.
-    if (!done) FillRect(dc, &box, (HBRUSH)GetStockObject(BLACK_BRUSH));
-}
-
-// Draws white text, at 50% opacity if dimmed, without adding any background.
-static void DrawLabel(HDC dc, const RECT& box, int baseline, const wchar_t* text,
-                      bool dimmed)
-{
-    const AlphaBlendFn blend = GetAlphaBlend();
-    const int w = Width(box), h = Height(box), length = lstrlenW(text);
-    HDC layer = dimmed && blend ? CreateCompatibleDC(dc) : nullptr;
-    HBITMAP bitmap = layer ? CreateCompatibleBitmap(dc, w, h) : nullptr;
-    if (bitmap) {
-        // Draw opaque text over a copy of the background, then blend it back by half.
-        const HGDIOBJ oldBitmap = SelectObject(layer, bitmap);
-        const HGDIOBJ oldFont = SelectObject(layer, GetCurrentObject(dc, OBJ_FONT));
-        BitBlt(layer, 0, 0, w, h, dc, box.left, box.top, SRCCOPY);
-        SetBkMode(layer, TRANSPARENT);
-        SetTextColor(layer, RGB(255, 255, 255));
-        SetTextAlign(layer, TA_LEFT | TA_BASELINE);
-        TextOutW(layer, 0, baseline - box.top, text, length);
-        const BLENDFUNCTION half = { AC_SRC_OVER, 0, 128, 0 };
-        blend(dc, box.left, box.top, w, h, layer, 0, 0, w, h, half);
-        SelectObject(layer, oldFont);
-        SelectObject(layer, oldBitmap);
-        DeleteObject(bitmap);
-    } else {
-        SetTextColor(dc, dimmed ? RGB(128, 128, 128) : RGB(255, 255, 255));
-        SetTextAlign(dc, TA_LEFT | TA_BASELINE);
-        TextOutW(dc, box.left, baseline, text, length);
-    }
-    if (layer) DeleteDC(layer);
-}
+// ================================================================ UI overlays
+// GDI only rasterizes text into an offscreen bitmap; SDL draws it on screen.
 
 // The system message font, shared by all overlays.
 struct UiText {
@@ -3874,8 +3554,10 @@ struct UiText {
     {
         NONCLIENTMETRICSW metrics = {};
         metrics.cbSize = sizeof(metrics);
-        if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0))
+        if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0)) {
+            metrics.lfMessageFont.lfQuality = ANTIALIASED_QUALITY; // no color fringes
             font = CreateFontIndirectW(&metrics.lfMessageFont);
+        }
         SelectObject(dc, font ? font : GetStockObject(DEFAULT_GUI_FONT));
         GetTextMetricsW(dc, &tm);
     }
@@ -3887,46 +3569,26 @@ struct UiText {
     UiText(const UiText&) = delete;
     UiText& operator=(const UiText&) = delete;
 
-    // Shades the box and clips further drawing to it.
-    void Backdrop(const RECT& box) const
+    // Registers the box (it becomes a shaded backdrop) and clips drawing to it.
+    void Backdrop(Viewer* v, const RECT& box) const
     {
-        ShadeRect(dc, box);
+        v->boxes.push_back(box);
         IntersectClipRect(dc, box.left, box.top, box.right, box.bottom);
         SetBkMode(dc, TRANSPARENT);
     }
 };
 
-// Vertical extent of the visible glyphs, relative to the baseline (up is positive).
-static bool InkBounds(HDC dc, const std::wstring& text, int& top, int& bottom)
-{
-    const MAT2 identity = { { 0, 1 }, { 0, 0 }, { 0, 0 }, { 0, 1 } };
-    bool found = false;
-    for (wchar_t c : text) {
-        if (c == L' ') continue; // nothing visible
-        GLYPHMETRICS gm = {};
-        if (GetGlyphOutlineW(dc, c, GGO_METRICS, &gm, 0, nullptr, &identity) == GDI_ERROR)
-            return false; // not an outline font
-        const int high = (int)gm.gmptGlyphOrigin.y;
-        const int low = high - (int)gm.gmBlackBoxY;
-        top = found ? std::max(top, high) : high;
-        bottom = found ? std::min(bottom, low) : low;
-        found = true;
-    }
-    return found;
-}
-
 // Shows error messages for any file, and the page number for ZIP and PDF files.
 // The background wraps the text. Sits above the media bar when that is up.
-static void DrawCounter(HDC dc, const RECT& area, const Viewer* v)
+static void DrawCounter(HDC dc, const RECT& area, Viewer* v)
 {
     RECT rc = area;
     if (!IsRectEmpty(&v->bar)) rc.bottom = v->bar.top;
     std::wstring text = v->message;
-    const bool number = text.empty();
     auto position = [](size_t page, const Session& s) {
-        return std::to_wstring(page + 1) + L" / " + std::to_wstring(s.slots.size());
+        return std::to_wstring(page + 1) + L" / " + std::to_wstring(s.pages);
     };
-    if (number && v->counter && v->session && v->session->Paged()) {
+    if (text.empty() && v->counter && v->session && v->session->Paged()) {
         text = position(v->page, *v->session);
         if (v->inner && v->inner->pdf) // the page within a PDF inside a ZIP
             text += L" (" + position(v->sub, *v->inner) + L")";
@@ -3937,14 +3599,9 @@ static void DrawCounter(HDC dc, const RECT& area, const Viewer* v)
     SIZE extent = {};
     GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &extent);
 
-    // By default the line, without the font's blank top margin.
-    int top = ui.tm.tmAscent - std::max(0L, ui.tm.tmInternalLeading);
-    int bottom = -ui.tm.tmDescent;
-    int high = 0, low = 0;
-    if (number && InkBounds(dc, text, high, low)) { // exactly the visible glyphs
-        top = high;
-        bottom = low;
-    }
+    // The line, without the font's blank top margin.
+    const int top = ui.tm.tmAscent - std::max(0L, ui.tm.tmInternalLeading);
+    const int bottom = -ui.tm.tmDescent;
 
     // Centered, flush with the bottom edge, and never larger than the area.
     const int w = std::min((int)extent.cx, Width(rc));
@@ -3952,7 +3609,7 @@ static void DrawCounter(HDC dc, const RECT& area, const Viewer* v)
     const LONG left = rc.left + (Width(rc) - w) / 2;
     const RECT box = { left, rc.bottom - h, left + w, rc.bottom };
 
-    ui.Backdrop(box);
+    ui.Backdrop(v, box);
     SetTextColor(dc, RGB(255, 255, 255));
     const int baseline = box.bottom + bottom;
     if (extent.cx <= w) {
@@ -3966,29 +3623,21 @@ static void DrawCounter(HDC dc, const RECT& area, const Viewer* v)
 }
 
 // Playback, loop, volume or mute state in the center, wrapped tightly.
-static void DrawToast(HDC dc, const RECT& area, const Viewer* v)
+static void DrawToast(HDC dc, const RECT& area, Viewer* v)
 {
     if (v->toast.empty()) return;
     const UiText ui(dc);
     const int length = (int)v->toast.size();
     SIZE extent = {};
     GetTextExtentPoint32W(dc, v->toast.c_str(), length, &extent);
-    int top = ui.tm.tmAscent, bottom = -ui.tm.tmDescent;
-    int high = 0, low = 0;
-    if (InkBounds(dc, v->toast, high, low)) {
-        top = high;
-        bottom = low;
-    }
     const LONG x = area.left + (Width(area) - extent.cx) / 2;
-    const LONG y = area.top + (Height(area) - (top - bottom)) / 2;
-    const RECT box = { x, y, x + extent.cx, y + (top - bottom) };
-    ui.Backdrop(box);
+    const LONG y = area.top + (Height(area) - ui.tm.tmHeight) / 2;
+    const RECT box = { x, y, x + extent.cx, y + ui.tm.tmHeight };
+    ui.Backdrop(v, box);
     SetTextColor(dc, RGB(255, 255, 255));
     SetTextAlign(dc, TA_LEFT | TA_BASELINE);
-    TextOutW(dc, x, box.bottom + bottom, v->toast.c_str(), length);
+    TextOutW(dc, x, y + ui.tm.tmAscent, v->toast.c_str(), length);
 }
-
-// ================================================================ Media bar
 
 static std::wstring TimeText(double seconds)
 {
@@ -4018,29 +3667,26 @@ static void DrawBar(HDC dc, const RECT& area, Viewer* v)
     const bool dimmed[kActions] = { false, !g_loop, !g_muted };
 
     const UiText ui(dc);
-    int top = ui.tm.tmAscent, bottom = -ui.tm.tmDescent;
-    int high = 0, low = 0;
-    // Every possible label and digit is measured, so the height never changes
-    // on a toggle or a volume change.
-    if (InkBounds(dc, text + L"RESUMEPAUSELOOPMUTE0123456789%", high, low)) {
-        top = high;
-        bottom = low;
-    }
-    const int h = std::min(top - bottom, Height(area));
+    const int h = std::min((int)ui.tm.tmHeight, Height(area));
     v->bar = { area.left, area.bottom - h, area.right, area.bottom };
     if (IsRectEmpty(&v->bar)) {
         SetRectEmpty(&v->bar);
         return;
     }
-    ui.Backdrop(v->bar);
-    const int baseline = v->bar.bottom + bottom;
+    ui.Backdrop(v, v->bar);
+    const int baseline = v->bar.bottom - ui.tm.tmDescent;
+    SetTextAlign(dc, TA_LEFT | TA_BASELINE);
+    auto put = [&](LONG x, const wchar_t* s, bool dim) {
+        SetTextColor(dc, dim ? RGB(128, 128, 128) : RGB(255, 255, 255));
+        TextOutW(dc, x, baseline, s, lstrlenW(s));
+    };
 
     LONG x = v->bar.left;
     for (int i = 0; i < kActions; ++i) {
         SIZE label = {};
         GetTextExtentPoint32W(dc, labels[i], lstrlenW(labels[i]), &label);
         v->buttons[i] = { x, v->bar.top, x + label.cx, v->bar.bottom };
-        DrawLabel(dc, v->buttons[i], baseline, labels[i], dimmed[i]);
+        put(x, labels[i], dimmed[i]);
         x = v->buttons[i].right + kButtonGap;
     }
 
@@ -4048,22 +3694,18 @@ static void DrawBar(HDC dc, const RECT& area, Viewer* v)
     SIZE extent = {};
     GetTextExtentPoint32W(dc, volume.c_str(), (int)volume.size(), &extent);
     const LONG volumeLeft = v->bar.right - extent.cx;
-    DrawLabel(dc, { volumeLeft, v->bar.top, v->bar.right, v->bar.bottom }, baseline,
-              volume.c_str(), false);
+    put(volumeLeft, volume.c_str(), false);
 
     // Timestamp, one button gap to the left of the percentage.
     GetTextExtentPoint32W(dc, text.c_str(), (int)text.size(), &extent);
-    const LONG timeRight = volumeLeft - kButtonGap;
-    const LONG timeLeft = timeRight - extent.cx;
-    DrawLabel(dc, { timeLeft, v->bar.top, timeRight, v->bar.bottom }, baseline,
-              text.c_str(), false);
+    const LONG timeLeft = volumeLeft - kButtonGap - extent.cx;
+    put(timeLeft, text.c_str(), false);
 
     v->track = { x, v->bar.top, timeLeft, v->bar.bottom };
     if (Width(v->track) <= 0) {
         SetRectEmpty(&v->track);
         return;
     }
-    const HBRUSH white = (HBRUSH)GetStockObject(WHITE_BRUSH);
     const int middle = v->bar.top + h / 2;
     const int half = std::max(1L, ui.tm.tmHeight / 8);
     RECT line = { v->track.left, middle - half, v->track.right, middle + half };
@@ -4071,7 +3713,7 @@ static void DrawBar(HDC dc, const RECT& area, Viewer* v)
     if (status.duration > 0) {
         line.right = line.left + (LONG)(Width(v->track) *
                      std::clamp(status.position / status.duration, 0.0, 1.0));
-        FillRect(dc, &line, white);
+        FillRect(dc, &line, (HBRUSH)GetStockObject(WHITE_BRUSH));
     }
 }
 
@@ -4082,8 +3724,6 @@ static void SeekToCursor(HWND hwnd, Viewer* v, int x)
     v->media->SeekTo(at * v->media->Status().duration);
     Redraw(hwnd);
 }
-
-// ================================================================ Layers panel
 
 // Lists the layers of a group, topmost first.
 static void AddRows(Viewer* v, const PsdDocument& psd, int parent, int depth, bool locked)
@@ -4136,11 +3776,11 @@ static void DrawPanel(HDC dc, const RECT& area, Viewer* v)
     v->scroll = std::clamp(v->scroll, 0, std::max(0, content - height));
     v->panel = { area.right - width, area.top, area.right, area.top + height };
 
-    ui.Backdrop(v->panel);
+    ui.Backdrop(v, v->panel);
     const UINT format = DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
     const int origin = v->panel.top - v->leading - v->scroll;
     // Only rows that intersect the panel are visited.
-    for (int n = std::max(0L, (v->panel.top - origin) / v->rowHeight);
+    for (int n = std::max(0, (int)(v->panel.top - origin) / v->rowHeight);
          n < (int)v->rows.size(); ++n) {
         const PanelRow& row = v->rows[n];
         const int top = origin + n * v->rowHeight;
@@ -4156,97 +3796,172 @@ static void DrawPanel(HDC dc, const RECT& area, Viewer* v)
     }
 }
 
-// True while the panel or bar is being dragged or the cursor rests inside one.
-static bool PanelInUse(HWND hwnd, const Viewer* v)
-{
-    if (v->pressing || v->seeking) return true;
-    POINT p;
-    if (v->zooming || !GetCursorPos(&p) || WindowFromPoint(p) != hwnd) return false;
-    ScreenToClient(hwnd, &p);
-    return PtInRect(&v->panel, p) || PtInRect(&v->bar, p);
-}
+// ================================================================ UI texture
 
-// A click on the panel: + and - expand or collapse, a name shows or hides its layer.
-static void ClickPanel(HWND hwnd, Viewer* v, POINT p)
+static void FreeUiBitmap(Viewer* v)
 {
-    if (!v->session || !Doc(v)->psd || v->rowHeight <= 0) return;
-    const int index = (p.y - v->panel.top + v->scroll + v->leading) / v->rowHeight;
-    if (index < 0 || index >= (int)v->rows.size()) return;
-    const PanelRow row = v->rows[index];
-
-    if (row.layer < 0) {
-        v->panelOpen = !v->panelOpen;
-        v->scroll = 0;
-    } else if (row.group && p.x < v->panel.left + (row.depth + 1) * v->iconWidth) {
-        v->collapsed[row.layer] ^= 1;
-    } else if (!row.locked) {
-        v->visible[row.layer] ^= 1;
-        Doc(v)->SetVisibility(hwnd, v->visible);
+    if (v->uiDc) {
+        if (v->uiOld) SelectObject(v->uiDc, v->uiOld);
+        DeleteDC(v->uiDc);
     }
-    RedrawNow(hwnd);
+    if (v->uiDib) DeleteObject(v->uiDib);
+    v->uiDc = nullptr;
+    v->uiDib = nullptr;
+    v->uiOld = nullptr;
+    v->uiBits = nullptr;
+    v->uiSize = {};
+    v->boxes.clear();
 }
 
-// Draws only where there is something to show; no background is ever painted
-// behind the media.
-static void Paint(HWND hwnd, Viewer* v)
+static bool CreateUiBitmap(Viewer* v, SIZE size)
 {
-    PAINTSTRUCT ps;
-    HDC screen = BeginPaint(hwnd, &ps);
-    RECT rc;
-    GetClientRect(hwnd, &rc);
-    const bool picture = v->shown && !IsRectEmpty(&v->view);
-    if (!IsRectEmpty(&rc) && (picture || !v->message.empty())) {
-        HDC dc = CreateCompatibleDC(screen);
-        HBITMAP buffer = CreateCompatibleBitmap(screen, rc.right, rc.bottom);
-        HGDIOBJ old = SelectObject(dc, buffer);
-        const RECT area = OverlayArea(hwnd, v);
+    FreeUiBitmap(v);
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = size.cx;
+    bi.bmiHeader.biHeight = -size.cy; // top-down
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    v->uiDc = CreateCompatibleDC(nullptr);
+    v->uiDib = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!v->uiDc || !v->uiDib || !bits) {
+        FreeUiBitmap(v);
+        return false;
+    }
+    v->uiOld = SelectObject(v->uiDc, v->uiDib);
+    v->uiBits = static_cast<BYTE*>(bits);
+    v->uiSize = size;
+    memset(bits, 0, (size_t)size.cx * size.cy * 4);
+    return true;
+}
 
-        if (picture) {
-            const Picture& pic = *v->shown;
-            // The pre-scaled copy holds frame 0 only, so animations never have one.
-            const Image& img = !pic.fit.pixels.empty() ? pic.fit : Current(v);
-            Draw(dc, img, v->view, pic.Animated() || pic.video, pic.gif, pic.skia);
-        } else { // the strip that keeps a message readable
-            FillRect(dc, &area, (HBRUSH)GetStockObject(BLACK_BRUSH));
+// Redraws the UI bitmap and uploads only the area that changed.
+static void UpdateOverlay(HWND hwnd, Viewer* v)
+{
+    v->uiDirty = false;
+    const bool wanted = !v->message.empty() || !v->toast.empty() ||
+        (v->counter && (v->media || (v->session && v->session->Paged()))) ||
+        (v->layers && v->session && Doc(v)->psd);
+    const SIZE size = v->main.size;
+    const bool same = v->uiDc && v->uiSize.cx == size.cx && v->uiSize.cy == size.cy;
+    if (!wanted || (!same && !CreateUiBitmap(v, size))) {
+        SetRectEmpty(&v->panel);
+        SetRectEmpty(&v->bar);
+        SetRectEmpty(&v->track);
+        for (RECT& button : v->buttons) button = {};
+        v->rows.clear();
+        v->main.DropUi();
+        FreeUiBitmap(v);
+        return;
+    }
+
+    const RECT all = { 0, 0, size.cx, size.cy };
+    RECT changed = {};
+    GdiFlush();
+    for (const RECT& box : v->boxes) { // erase the previous UI
+        RECT r;
+        if (!IntersectRect(&r, &box, &all)) continue;
+        for (int y = r.top; y < r.bottom; ++y)
+            memset(v->uiBits + ((size_t)y * size.cx + r.left) * 4, 0, (size_t)Width(r) * 4);
+        UnionRect(&changed, &changed, &r);
+    }
+    v->boxes.clear();
+
+    const RECT area = OverlayArea(hwnd, v);
+    DrawPanel(v->uiDc, area, v);
+    DrawBar(v->uiDc, area, v);
+    DrawCounter(v->uiDc, area, v);
+    DrawToast(v->uiDc, area, v);
+    GdiFlush();
+
+    // The text is gray on black with no alpha. Turn it into a 50% black backdrop
+    // under opaque text. Converted pixels have alpha set, so overlaps are done once.
+    for (const RECT& box : v->boxes) {
+        RECT r;
+        if (!IntersectRect(&r, &box, &all)) continue;
+        for (int y = r.top; y < r.bottom; ++y) {
+            BYTE* p = v->uiBits + ((size_t)y * size.cx + r.left) * 4;
+            for (int x = r.left; x < r.right; ++x, p += 4) {
+                if (p[3]) continue;
+                const unsigned level = std::max({ p[0], p[1], p[2] });
+                const unsigned alpha = std::min(255u, 128u + (level + 1) / 2);
+                p[0] = p[1] = p[2] = (BYTE)std::min(255u, level * 255 / alpha);
+                p[3] = (BYTE)alpha;
+            }
         }
-        DrawPanel(dc, area, v);
-        DrawBar(dc, area, v);
-        DrawCounter(dc, area, v);
-        DrawToast(dc, area, v);
-
-        BitBlt(screen, area.left, area.top, Width(area), Height(area),
-               dc, area.left, area.top, SRCCOPY);
-        SelectObject(dc, old);
-        DeleteObject(buffer);
-        DeleteDC(dc);
+        UnionRect(&changed, &changed, &r);
     }
-    EndPaint(hwnd, &ps);
+
+    const Sdl& sdl = GetSdl();
+    Lock lock(SdlMutex());
+    Surface& s = v->main;
+    if (!s.ui || s.uiSize.cx != size.cx || s.uiSize.cy != size.cy) {
+        s.DropUi();
+        s.ui = sdl.createTexture(s.renderer, kSdlArgb8888, kSdlStreaming, size.cx, size.cy);
+        if (!s.ui) return;
+        s.uiSize = size;
+        sdl.textureBlend(s.ui, kSdlBlendAlpha);
+        changed = all;
+    }
+    if (!IsRectEmpty(&changed)) {
+        const SdlRect r = { changed.left, changed.top, Width(changed), Height(changed) };
+        sdl.updateTexture(s.ui, &r,
+                          v->uiBits + ((size_t)r.y * size.cx + r.x) * 4, size.cx * 4);
+    }
+}
+
+// ================================================================ Rendering
+
+// Draws the viewer window: the media, then the UI texture.
+static void Render(HWND hwnd, Viewer* v)
+{
+    if (!v->sdl || v->rendering) return;
+    const bool picture = v->shown && !IsRectEmpty(&v->view);
+    if (!picture && v->message.empty()) return; // nothing is painted behind the media
+    v->rendering = true;
+    bool created = false;
+    if (v->main.Prepare(hwnd, created)) {
+        if (created) v->uiDirty = true;
+        if (v->uiDirty) UpdateOverlay(hwnd, v);
+        const Sdl& sdl = GetSdl();
+        Lock lock(SdlMutex());
+        sdl.drawColor(v->main.renderer, 0, 0, 0, 255);
+        sdl.clear(v->main.renderer);
+        if (picture && v->main.frame.Upload(v->main.renderer, v->main.limit, *v->shown))
+            v->main.frame.Draw(v->main.renderer, v->view, v->shown->rotation);
+        if (v->main.ui && !v->boxes.empty())
+            sdl.copy(v->main.renderer, v->main.ui, nullptr, nullptr);
+        sdl.present(v->main.renderer);
+    }
+    v->rendering = false;
+}
+
+// Draws the zoom overlay. The pixels are scaled by the GPU.
+static void RenderZoom(HWND zoom, Viewer* v)
+{
+    if (!v->sdl || !v->zooming || !v->shown) return;
+    RECT screen;
+    GetClientRect(zoom, &screen);
+    bool created = false;
+    if (IsRectEmpty(&screen) || !v->overlay.Prepare(zoom, created)) return;
+    const SIZE source = v->shown->source;
+    if (source.cx <= 0 || source.cy <= 0) return;
+    const SIZE s = Scaled(source.cx, source.cy,
+                          std::max((double)Width(screen) / source.cx,
+                                   (double)Height(screen) / source.cy));
+    const Sdl& sdl = GetSdl();
+    Lock lock(SdlMutex());
+    sdl.drawColor(v->overlay.renderer, 0, 0, 0, 255);
+    sdl.clear(v->overlay.renderer);
+    if (v->overlay.frame.Upload(v->overlay.renderer, v->overlay.limit, *v->shown))
+        v->overlay.frame.Draw(v->overlay.renderer,
+                              { v->panX, v->panY, v->panX + s.cx, v->panY + s.cy },
+                              v->shown->rotation);
+    sdl.present(v->overlay.renderer);
 }
 
 // ================================================================ Fullscreen zoom
-
-// The image size that covers the overlay.
-static SIZE ZoomSize(const Image& img, const RECT& screen)
-{
-    return Scaled(img.width, img.height, CoverScale(img, Width(screen), Height(screen)));
-}
-
-// Raw for every format: the pixels already in memory are copied 1:1, or stretched
-// by nearest pixel. No filtering, decoding or conversion happens here.
-static void PaintZoom(HWND zoom, Viewer* v)
-{
-    PAINTSTRUCT ps;
-    HDC dc = BeginPaint(zoom, &ps);
-    RECT screen;
-    GetClientRect(zoom, &screen);
-    if (v && v->shown && !IsRectEmpty(&screen)) {
-        const Image& img = Current(v);
-        const SIZE s = ZoomSize(img, screen);
-        Draw(dc, img, { v->panX, v->panY, v->panX + s.cx, v->panY + s.cy }, true, false,
-             v->shown->skia);
-    }
-    EndPaint(zoom, &ps);
-}
 
 // Maps the cursor position on the screen to the zoomed image offset.
 // force repaints even if the offset is unchanged (new zoom or new page).
@@ -4255,9 +3970,12 @@ static void UpdateZoom(Viewer* v, bool force = false)
     if (!v->zooming || !v->zoom || !v->shown) return;
     RECT screen;
     GetWindowRect(v->zoom, &screen); // the monitor rectangle it was created with
-    if (IsRectEmpty(&screen)) return;
+    const SIZE source = v->shown->source;
+    if (IsRectEmpty(&screen) || source.cx <= 0 || source.cy <= 0) return;
 
-    const SIZE s = ZoomSize(Current(v), screen);
+    const SIZE s = Scaled(source.cx, source.cy,
+                          std::max((double)Width(screen) / source.cx,
+                                   (double)Height(screen) / source.cy));
     POINT p;
     GetCursorPos(&p);
     auto pan = [](int position, int span, int size) {
@@ -4270,7 +3988,7 @@ static void UpdateZoom(Viewer* v, bool force = false)
     if (force || px != v->panX || py != v->panY) {
         v->panX = px;
         v->panY = py;
-        RedrawNow(v->zoom);
+        RepaintNow(v->zoom);
     }
 }
 
@@ -4294,11 +4012,20 @@ static LRESULT CALLBACK ZoomProc(HWND zoom, UINT msg, WPARAM wp, LPARAM lp)
         break;
     case WM_ERASEBKGND:
         return 1;
-    case WM_PAINT:
-        PaintZoom(zoom, v);
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        BeginPaint(zoom, &ps);
+        if (v && v->zoom == zoom) {
+            try { RenderZoom(zoom, v); } catch (...) {}
+        }
+        EndPaint(zoom, &ps);
         return 0;
-    case WM_NCDESTROY:
+    }
+    case WM_DESTROY:
         // Also covers Windows destroying the overlay along with its owner.
+        if (v && v->overlay.window == zoom) v->overlay.Reset();
+        break;
+    case WM_NCDESTROY:
         if (v && v->zoom == zoom) v->zoom = nullptr;
         break;
     }
@@ -4314,7 +4041,7 @@ static void EndZoom(HWND hwnd, Viewer* v)
     v->zoom = nullptr;
     if (zoom) DestroyWindow(zoom);
     if (GetCapture() == hwnd) ReleaseCapture();
-    Redraw(hwnd);
+    Repaint(hwnd);
 }
 
 // True only if the click and the cursor are both on the visible media of this window.
@@ -4364,39 +4091,30 @@ static void ScheduleFrame(HWND hwnd, Viewer* v, UINT delay)
 static void StartAnimation(HWND hwnd, Viewer* v)
 {
     KillTimer(hwnd, kAnimTimer);
-    v->frame = 0;
     v->played = 0;
-    if (!v->shown || !v->shown->Animated() || !v->session) return;
-
-    // A cached animation may have been played before, so rewind its decoder.
-    AnimPlayer* anim = v->shown->anim.get();
-    if (anim->next != 1) {
-        anim->Rewind();
-        if (!anim->Step(v->session->stop)) return;
-    }
+    if (!v->shown || !v->shown->anim || !v->shown->anim->hasReady) return;
     v->due = GetTickCount64();
-    ScheduleFrame(hwnd, v, anim->delay);
+    ScheduleFrame(hwnd, v, v->shown->anim->delay);
 }
 
+// Presents the frame decoded ahead, then decodes the one after it.
 static void NextFrame(HWND hwnd, Viewer* v)
 {
     KillTimer(hwnd, kAnimTimer);
-    if (!v->shown || !v->shown->Animated() || !v->session) return;
+    if (!v->shown || !v->shown->anim) return;
 
-    const Picture& pic = *v->shown;
-    size_t next = v->frame + 1;
-    if (next >= pic.anim->info.frames.size()) {
-        if (pic.loops && ++v->played >= pic.loops) return; // stay on the last frame
-        next = 0;
-        pic.anim->Rewind();
-    }
-    if (!pic.anim->Step(v->session->stop)) return;
+    Picture& pic = *v->shown;
+    AnimPlayer& anim = *pic.anim;
+    if (!anim.hasReady) return;
+    if (anim.readyIndex == 0 && pic.loops && ++v->played >= pic.loops)
+        return; // stay on the last frame
 
-    v->frame = next;
-    ScheduleFrame(hwnd, v, pic.anim->delay);
+    std::swap(pic.full, anim.ready); // the old buffer is reused for the next decode
+    pic.revision = NextRevision();
+    ScheduleFrame(hwnd, v, anim.readyDelay);
     // While zoomed, the viewer is fully covered, so only the overlay is painted.
-    if (v->zoom) RedrawNow(v->zoom);
-    else Redraw(hwnd);
+    RepaintNow(v->zoom ? v->zoom : hwnd);
+    anim.Prepare(kNever);
 }
 
 // ================================================================ Input gate
@@ -4504,10 +4222,7 @@ static void NotifySize(HWND hwnd, Viewer* v)
 // Paints the picture before returning.
 static void Display(HWND hwnd, Viewer* v, std::shared_ptr<Picture> picture)
 {
-    // Drop everything that belonged to the previous image before switching.
-    SetRectEmpty(&v->view);
     v->panX = v->panY = 0;
-
     v->shown = std::move(picture);
     v->size = v->shown->source;
     v->message.clear();
@@ -4516,7 +4231,6 @@ static void Display(HWND hwnd, Viewer* v, std::shared_ptr<Picture> picture)
     NotifySize(hwnd, v); // before painting; a resize arrives as WM_SIZE
     UpdateZoom(v, true);
     RedrawNow(hwnd);
-    GdiFlush();
 }
 
 // Stops audio or video and releases its mouse state.
@@ -4529,6 +4243,7 @@ static void StopMedia(HWND hwnd, Viewer* v)
     const bool captured = v->seeking;
     v->seeking = false;
     if (captured && GetCapture() == hwnd) ReleaseCapture();
+    v->barKey.clear();
     SetRectEmpty(&v->bar);
     SetRectEmpty(&v->track);
     for (RECT& button : v->buttons) button = {};
@@ -4540,7 +4255,6 @@ static void ShowFailure(HWND hwnd, Viewer* v)
     KillTimer(hwnd, kAnimTimer);
     StopMedia(hwnd, v);
     v->shown.reset();
-    v->frame = 0;
     v->size = {};
     SetRectEmpty(&v->view);
     v->message = L"Cannot display ";
@@ -4602,23 +4316,24 @@ static void SetupLayers(Viewer* v)
         v->collapsed.push_back(layer.info.type == 2);
 }
 
-// Shows entry v->page, which has already been requested. An embedded PDF or PSD is
-// opened from memory, at page 'start' (clamped). Returns false after a failure.
-static bool ShowEntry(HWND hwnd, Viewer* v, long long start, int direction)
+// Shows entry v->page. An embedded PDF or PSD is opened from memory, at page 'start'
+// (clamped). Returns false after a failure.
+static bool ShowEntry(HWND hwnd, Viewer* v, long long start)
 {
     DropInner(hwnd, v);
     KillTimer(hwnd, kAnimTimer);
     Session& outer = *v->session;
+    const bool zipped = !outer.archive.pages.empty();
+    const wchar_t* name = outer.Name(v->page).c_str();
 
-    if (outer.slots[v->page].streamed) { // audio or video inside a ZIP
+    if (zipped && IsMedia(name)) { // audio or video inside a ZIP
         EndZoom(hwnd, v);
         v->shown.reset();
-        v->frame = 0;
         v->size = {};
         SetRectEmpty(&v->view);
         auto media = std::make_shared<Media>();
         media->entry = outer.archive.pages[v->page].index;
-        if (!GetFfmpeg().ok || !media->Start(hwnd, outer.path.c_str(), Box(hwnd))) {
+        if (!GetFfmpeg().ok || !media->Start(hwnd, outer.path.c_str())) {
             ShowFailure(hwnd, v);
             return false;
         }
@@ -4635,20 +4350,18 @@ static bool ShowEntry(HWND hwnd, Viewer* v, long long start, int direction)
         return true; // otherwise the first frame arrives later
     }
 
-    if (outer.slots[v->page].embedded) {
-        const Bytes bytes = outer.WaitFor(v->page, &Slot::bytes);
+    if (zipped && IsEmbeddedDocument(name)) {
+        const Bytes bytes = outer.Read(v->page);
         auto doc = std::make_shared<Session>();
-        if (!bytes || !doc->OpenEmbedded(outer.Name(v->page), bytes, Box(hwnd),
-                                         ScreenSize(hwnd), start, direction)) {
+        if (!bytes || !doc->OpenEmbedded(outer.Name(v->page), bytes, ScreenSize(hwnd))) {
             ShowFailure(hwnd, v);
             return false;
         }
         // Kept even if this page fails, so the other pages can still be reached.
         v->inner = doc;
-        v->sub = doc->want;
+        v->sub = (size_t)std::clamp(start, 0LL, (long long)doc->pages - 1);
     }
-    std::shared_ptr<Picture> picture =
-        Doc(v)->WaitFor(v->inner ? v->sub : v->page, &Slot::picture);
+    std::shared_ptr<Picture> picture = Doc(v)->LoadPage(v->inner ? v->sub : v->page);
     if (!picture) {
         ShowFailure(hwnd, v);
         return false;
@@ -4662,23 +4375,23 @@ static bool ShowEntry(HWND hwnd, Viewer* v, long long start, int direction)
 // embedded PDF. Both are clamped.
 static void ShowPage(HWND hwnd, Viewer* v, long long page, long long sub)
 {
-    page = std::clamp(page, 0LL, (long long)v->session->slots.size() - 1);
+    page = std::clamp(page, 0LL, (long long)v->session->pages - 1);
 
     if (page == (long long)v->page) {
-        if (!v->inner || !v->inner->pdf) return;
-        sub = std::clamp(sub, 0LL, (long long)v->inner->slots.size() - 1);
-        if (sub == (long long)v->sub) return;
-        v->sub = (size_t)sub;
-        v->inner->Request(v->sub);
-        if (auto picture = v->inner->WaitFor(v->sub, &Slot::picture))
-            Display(hwnd, v, std::move(picture));
-        else
-            ShowFailure(hwnd, v);
+        Session* doc = Doc(v);
+        if (!doc->pdf) return;
+        const long long want = v->inner ? sub : page;
+        if (!v->inner) return;
+        const size_t next = (size_t)std::clamp(want, 0LL, (long long)doc->pages - 1);
+        if (next == v->sub) return;
+        v->sub = next;
+        v->shown.reset(); // free the old page before decoding the new one
+        if (auto picture = doc->LoadPage(v->sub)) Display(hwnd, v, std::move(picture));
+        else ShowFailure(hwnd, v);
     } else {
-        const int direction = page > (long long)v->page ? 1 : -1;
         v->page = (size_t)page;
-        v->session->Request(v->page);
-        ShowEntry(hwnd, v, sub, direction);
+        v->shown.reset();
+        ShowEntry(hwnd, v, sub);
         Reap(v);
     }
 }
@@ -4688,8 +4401,39 @@ static void ShowPage(HWND hwnd, Viewer* v, long long page, long long sub)
 static void StepPage(HWND hwnd, Viewer* v, int direction, bool jump = false)
 {
     if ((!v->session && !v->media) || v->pending) return;
-    v->dir = direction;
     v->pending = PostMessageW(hwnd, kStep, jump, direction) != FALSE;
+}
+
+// ================================================================ Input
+
+// True while the panel or bar is being dragged or the cursor rests inside one.
+static bool PanelInUse(HWND hwnd, const Viewer* v)
+{
+    if (v->pressing || v->seeking) return true;
+    POINT p;
+    if (v->zooming || !GetCursorPos(&p) || WindowFromPoint(p) != hwnd) return false;
+    ScreenToClient(hwnd, &p);
+    return PtInRect(&v->panel, p) || PtInRect(&v->bar, p);
+}
+
+// A click on the panel: + and - expand or collapse, a name shows or hides its layer.
+static void ClickPanel(HWND hwnd, Viewer* v, POINT p)
+{
+    if (!v->session || !Doc(v)->psd || v->rowHeight <= 0) return;
+    const int index = (p.y - v->panel.top + v->scroll + v->leading) / v->rowHeight;
+    if (index < 0 || index >= (int)v->rows.size()) return;
+    const PanelRow row = v->rows[index];
+
+    if (row.layer < 0) {
+        v->panelOpen = !v->panelOpen;
+        v->scroll = 0;
+    } else if (row.group && p.x < v->panel.left + (row.depth + 1) * v->iconWidth) {
+        v->collapsed[row.layer] ^= 1;
+    } else if (!row.locked) {
+        v->visible[row.layer] ^= 1;
+        Doc(v)->SetVisibility(hwnd, v->visible);
+    }
+    RedrawNow(hwnd);
 }
 
 // Scrolls the layers panel if the cursor is over it.
@@ -4698,7 +4442,7 @@ static bool ScrollPanel(HWND hwnd, Viewer* v, WPARAM wp)
     if (v->zooming || IsRectEmpty(&v->panel) || !PtInRect(&v->panel, ClientCursor(hwnd)))
         return false;
     v->scroll -= GET_WHEEL_DELTA_WPARAM(wp) * v->rowHeight * 3 / WHEEL_DELTA;
-    Redraw(hwnd); // painting clamps the offset
+    Redraw(hwnd); // drawing clamps the offset
     return true;
 }
 
@@ -4776,9 +4520,9 @@ static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags, DWORD time
 
     // Jumps stay inside the current archive or PDF.
     const bool home = key == VK_HOME;
-    bool there = v->page == (home ? 0 : v->session->slots.size() - 1);
+    bool there = v->page == (home ? 0 : v->session->pages - 1);
     if (there && v->inner && v->inner->pdf)
-        there = v->sub == (home ? 0 : v->inner->slots.size() - 1);
+        there = v->sub == (home ? 0 : v->inner->pages - 1);
     if (there) return v->zooming;
     StepPage(hwnd, v, home ? -1 : 1, true);
     return true;
@@ -4822,95 +4566,7 @@ static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
 
 // ================================================================ Loading
 
-// Returns a cached session, or starts a new one.
-static std::shared_ptr<Session> Acquire(HWND hwnd, Viewer* v, const wchar_t* path)
-{
-    const Stamp stamp = FileStamp(path);
-    auto& cache = v->cache;
-    const auto it = std::find_if(cache.begin(), cache.end(), [path](const auto& s) {
-        return SameName(s->path.c_str(), path);
-    });
-    if (it != cache.end()) {
-        std::shared_ptr<Session> s = *it;
-        if (s->stamp.time == stamp.time && s->stamp.size == stamp.size) {
-            std::rotate(it, it + 1, cache.end()); // most recently used
-            return s;
-        }
-        cache.erase(it);
-        Retire(v, std::move(s)); // the file has changed
-    }
-    auto s = std::make_shared<Session>();
-    const SIZE screen = ScreenSize(hwnd);
-    if (!s->Open(path, Box(hwnd), screen)) return nullptr;
-    if (!IsDocument(path)) {
-        cache.push_back(s);
-        while (cache.size() > kKeepFiles) {
-            Retire(v, cache.front());
-            cache.erase(cache.begin());
-        }
-    }
-    return s;
-}
-
-// Reads the folder only when it is new or has changed.
-static void RefreshListing(Listing& list, const std::wstring& folder)
-{
-    const ULONGLONG time = FileStamp(folder.c_str()).time;
-    if (list.folder == folder && list.time == time) return;
-    list.folder = folder;
-    list.time = time;
-    list.names.clear();
-
-    WIN32_FIND_DATAW fd;
-    HANDLE find = FindFirstFileExW((folder + L"*").c_str(), FindExInfoBasic, &fd,
-                                   FindExSearchNameMatch, nullptr,
-                                   FIND_FIRST_EX_LARGE_FETCH);
-    if (find == INVALID_HANDLE_VALUE) return;
-    do {
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
-            IsSupportedImage(fd.cFileName))
-            list.names.push_back(fd.cFileName);
-    } while (FindNextFileW(find, &fd));
-    FindClose(find);
-    std::sort(list.names.begin(), list.names.end(), NaturalLess);
-}
-
-// Preloads two files ahead and one behind, in name order.
-static void Prefetch(HWND hwnd, Viewer* v)
-{
-    if (!v->session || IsDocument(v->session->path.c_str())) return;
-    const std::wstring path = v->session->path;
-    const size_t cut = path.find_last_of(L"\\/") + 1;
-    const std::wstring folder = path.substr(0, cut), name = path.substr(cut);
-
-    RefreshListing(v->listing, folder);
-    const auto& names = v->listing.names;
-    const auto found = std::find_if(names.begin(), names.end(), [&](const std::wstring& n) {
-        return SameName(n.c_str(), name.c_str());
-    });
-    if (found == names.end()) return;
-
-    const long long here = found - names.begin();
-    std::vector<std::wstring> wanted = { path };
-    for (int step : { -1, 2, 1 }) { // the nearest one ahead becomes most recent
-        const long long i = here + (long long)step * v->dir;
-        if (i >= 0 && i < (long long)names.size())
-            wanted.push_back(folder + names[(size_t)i]);
-    }
-
-    // Stop unfinished preloads that are no longer useful.
-    for (size_t i = v->cache.size(); i-- > 0;) {
-        const bool keep = std::any_of(wanted.begin(), wanted.end(), [&](const auto& w) {
-            return SameName(w.c_str(), v->cache[i]->path.c_str());
-        });
-        if (keep || v->cache[i]->Ready()) continue;
-        Retire(v, v->cache[i]);
-        v->cache.erase(v->cache.begin() + i);
-    }
-    for (size_t i = 1; i < wanted.size(); ++i) Acquire(hwnd, v, wanted[i].c_str());
-}
-
-// Detaches the current file. A standalone image stays cached.
+// Detaches the current file and releases everything it used.
 static void Unload(HWND hwnd, Viewer* v)
 {
     KillTimer(hwnd, kAnimTimer);
@@ -4920,16 +4576,18 @@ static void Unload(HWND hwnd, Viewer* v)
     EndZoom(hwnd, v); // also releases the mouse
     DropInner(hwnd, v); // also stops audio and video
     if (v->session) {
-        if (IsDocument(v->session->path.c_str())) Retire(v, v->session);
+        Retire(v, std::move(v->session));
         v->session.reset();
     }
-    v->page = v->frame = 0;
+    v->page = 0;
     v->played = 0;
     v->wheel = 0;
     v->message.clear();
     v->size = v->told = {};
+    v->uiDirty = true;
 }
 
+// Unloads and releases all pixel memory. Nothing is repainted.
 static void Clear(HWND hwnd, Viewer* v)
 {
     KillTimer(hwnd, kCounterTimer);
@@ -4937,6 +4595,10 @@ static void Clear(HWND hwnd, Viewer* v)
     v->shown.reset();
     SetRectEmpty(&v->view);
     v->counter = v->layers = false;
+    v->main.frame.Reset();
+    v->main.DropUi();
+    FreeUiBitmap(v);
+    Reap(v);
 }
 
 // Returns once the image is on screen.
@@ -4962,59 +4624,106 @@ static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
     };
     if (!path) return fail();
     try {
-        FillScreen(hwnd, v); // first, so everything is scaled for the full screen
+        FillScreen(hwnd, v); // first, so everything is sized for the full screen
+        // Free the old pixels before decoding. The screen keeps the last presented frame.
+        v->shown.reset();
         if (IsMedia(path)) {
             auto media = std::make_shared<Media>();
-            if (!GetFfmpeg().ok || !media->Start(hwnd, path, Box(hwnd))) return fail();
+            if (!GetFfmpeg().ok || !media->Start(hwnd, path)) return fail();
             WaitForSingleObject(media->ready, kMediaWaitMs);
             if (media->Status().failed) return fail();
             v->media = media;
-            v->shown.reset();
             SetRectEmpty(&v->view);
             if (auto picture = media->Take()) Display(hwnd, v, std::move(picture));
             else Redraw(hwnd); // a slow file: its first frame arrives later
             ShowCounter(hwnd, v);
             return TRUE;
         }
-        v->session = Acquire(hwnd, v, path);
-        if (!v->session) return fail();
-        v->session->SetBox(Box(hwnd));
-        v->session->Request(0);
+        auto session = std::make_shared<Session>();
+        if (!session->Open(path, ScreenSize(hwnd))) return fail();
+        v->session = std::move(session);
         if (turned) v->counter = true; // painted together with the first page
-        const bool shown = ShowEntry(hwnd, v, 0, 1);
+        const bool shown = ShowEntry(hwnd, v, 0);
         // A ZIP with more to show stays open when its first page fails.
         const bool browsable = IsZip(path) &&
-            (v->session->slots.size() > 1 || (v->inner && v->inner->slots.size() > 1));
+            (v->session->pages > 1 || (v->inner && v->inner->pages > 1));
         if (!shown && !browsable) return fail();
         if (turned) ShowCounter(hwnd, v);
     } catch (...) {
         return fail();
     }
-    PostMessageW(hwnd, kPrefetch, 0, 0);
     return TRUE;
 }
 
 // ================================================================ Viewer window
 
-// Fits everything again after the window size changed.
+// Fits everything again after the window size changed. The renderer is recreated
+// by the next paint if needed.
 static void Relayout(HWND hwnd, Viewer* v)
 {
-    // Pre-scale later pages and files for the new size.
-    const SIZE box = Box(hwnd);
-    if (v->session) v->session->SetBox(box);
-    if (v->inner) v->inner->SetBox(box);
-    for (const auto& s : v->cache) s->SetBox(box);
-    MediaTarget(hwnd, v);
     LockView(hwnd, v);
     UpdateZoom(v);
     Redraw(hwnd);
+}
+
+// True if what the visible media bar shows has changed since the last call.
+static bool BarChanged(Viewer* v, const MediaStatus& status)
+{
+    if (!v->counter) return false;
+    const int filled = status.duration > 0
+        ? (int)(Width(v->track) *
+                std::clamp(status.position / status.duration, 0.0, 1.0))
+        : 0;
+    std::wstring key = TimeText(status.position) + L"/" + TimeText(status.duration) +
+                       (status.paused ? L"P" : L"R") + std::to_wstring(filled);
+    if (key == v->barKey) return false;
+    v->barKey = std::move(key);
+    return true;
+}
+
+static void OnMediaFrame(HWND hwnd, Viewer* v)
+{
+    if (!v->media) return;
+    const MediaStatus status = v->media->Status();
+    if (status.failed) {
+        ShowFailure(hwnd, v);
+        return;
+    }
+    bool repaint = false;
+    std::shared_ptr<Picture> picture = v->media->Take();
+    if (picture && picture != v->shown) {
+        const bool first = !v->shown;
+        // Lay out only when needed, so ordinary frames leave the UI texture alone.
+        const bool layout = first || !v->message.empty() ||
+                            picture->source.cx != v->size.cx ||
+                            picture->source.cy != v->size.cy;
+        v->shown = std::move(picture);
+        if (layout) {
+            v->size = v->shown->source;
+            v->message.clear();
+            LockView(hwnd, v);
+            if (first) NotifySize(hwnd, v);
+        }
+        UpdateZoom(v, true);
+        repaint = true;
+    }
+    if (BarChanged(v, status)) {
+        v->uiDirty = true;
+        repaint = true;
+    }
+    if (repaint && !v->zoom) Repaint(hwnd); // EndZoom repaints the covered viewer
 }
 
 static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     Viewer* v = ViewerData(hwnd);
     if (msg == WM_NCCREATE) {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(new Viewer));
+        try {
+            v = new Viewer;
+        } catch (...) {
+            return FALSE;
+        }
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(v));
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     if (!v) return DefWindowProcW(hwnd, msg, wp, lp);
@@ -5022,26 +4731,28 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case WM_CREATE:
         GetCursorPos(&v->last);
+        v->sdl = SdlStart();
         v->keys = SetWindowsHookExW(WH_GETMESSAGE, KeyHook, nullptr, GetCurrentThreadId());
         v->closing = SetWindowsHookExW(WH_CALLWNDPROC, CloseHook, nullptr,
                                        GetCurrentThreadId());
         return 0;
 
     case DVPLUGINMSG_LOADW:
+        if (!v->sdl) return FALSE; // no SDL2.dll: let Opus use its own viewer
         return Load(hwnd, v, reinterpret_cast<const wchar_t*>(lp));
 
     case kStep: {
         v->pending = false;
         if (!v->session && !v->media) return 0;
         const int dir = lp < 0 ? -1 : 1;
-        const size_t count = v->session ? v->session->slots.size() : 1;
+        const size_t count = v->session ? v->session->pages : 1;
         long long page = (long long)v->page, sub = (long long)v->sub;
 
         if (wp) { // Home or End
             page = dir < 0 ? 0 : (long long)count - 1;
             sub = dir < 0 ? 0 : kLastPage;
         } else if (v->inner && v->inner->pdf &&
-                   (dir < 0 ? v->sub > 0 : v->sub + 1 < v->inner->slots.size())) {
+                   (dir < 0 ? v->sub > 0 : v->sub + 1 < v->inner->pages)) {
             sub += dir; // within an embedded PDF
         } else if (dir < 0 ? v->page == 0 : v->page + 1 >= count) {
             // Past either end: ask Opus for the neighbouring file, once.
@@ -5062,48 +4773,28 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         if (!v->session) return 0;
         ShowCounter(hwnd, v); // first, so the new page is painted with its index
-        try { ShowPage(hwnd, v, page, sub); } catch (...) {}
+        try { ShowPage(hwnd, v, page, sub); } catch (...) { ShowFailure(hwnd, v); }
         Redraw(hwnd); // the inner page count may be new
-        ShowCounter(hwnd, v); // the 100 ms starts once the page is on screen
+        ShowCounter(hwnd, v); // the idle time starts once the page is on screen
         MarkReady();
         return 0;
     }
-
-    case kPrefetch:
-        try { Prefetch(hwnd, v); } catch (...) {}
-        Reap(v);
-        return 0;
 
     case kFit:
         FillScreen(hwnd, v);
         ClipFrame(hwnd, v);
         return 0;
 
-    case kMediaFrame: {
-        if (!v->media) return 0;
-        if (v->media->Status().failed) {
-            ShowFailure(hwnd, v);
-            return 0;
-        }
-        std::shared_ptr<Picture> picture = v->media->Take();
-        if (picture && picture != v->shown) {
-            const bool first = !v->shown;
-            v->shown = std::move(picture);
-            v->size = v->shown->source;
-            v->message.clear();
-            LockView(hwnd, v);
-            if (first) NotifySize(hwnd, v);
-            UpdateZoom(v, true);
-        }
-        if (!v->zoom) Redraw(hwnd); // EndZoom repaints the covered viewer
+    case kMediaFrame:
+        try { OnMediaFrame(hwnd, v); } catch (...) {}
         return 0;
-    }
 
     case kLayersReady: {
         if (!v->session || !Doc(v)->psd) return 0;
-        std::shared_ptr<Picture> picture = Doc(v)->Latest();
-        if (picture && picture != v->shown) {
+        std::shared_ptr<Picture> picture = Doc(v)->Take();
+        if (picture) {
             v->shown = std::move(picture);
+            v->message.clear();
             LockView(hwnd, v);
             UpdateZoom(v, true);
             Redraw(hwnd);
@@ -5146,8 +4837,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case DVPLUGINMSG_CLEAR:
     case DVPLUGINMSG_CLEARFORDELETE:
         Clear(hwnd, v); // no repaint: clearing must not flash anything
-        if (msg == DVPLUGINMSG_CLEARFORDELETE) { // release every file
-            v->cache.clear();
+        if (msg == DVPLUGINMSG_CLEARFORDELETE) { // wait until every file is released
             v->retired.clear();
             v->retiredMedia.clear();
         }
@@ -5275,9 +4965,17 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_ERASEBKGND:
         return 1;
 
-    case WM_PAINT:
-        Paint(hwnd, v);
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        BeginPaint(hwnd, &ps);
+        try {
+            Render(hwnd, v);
+        } catch (...) {
+            v->rendering = false;
+        }
+        EndPaint(hwnd, &ps);
         return 0;
+    }
 
     case WM_DESTROY:
         if (v->keys) UnhookWindowsHookEx(v->keys);
@@ -5286,9 +4984,14 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         v->fitting = true; // restoring must not fill the screen again
         RestoreFrame(v); // cloaks first, so the teardown below is never seen
         Clear(hwnd, v);
-        v->cache.clear();
         v->retired.clear(); // waits for the threads before the DLL can unload
         v->retiredMedia.clear();
+        v->overlay.Reset();
+        v->main.Reset();
+        if (v->sdl) {
+            v->sdl = false;
+            SdlStop();
+        }
         return 0;
 
     case WM_NCDESTROY:
