@@ -70,6 +70,7 @@ static const SIZE kAudioSize = { 480, 160 }; // picture size for audio without c
 
 static HINSTANCE g_module;
 static const wchar_t kClass[] = L"Viewer";
+static const wchar_t kZoomClass[] = L"ViewerZoom";
 static const UINT kStep = WM_APP + 1; // wParam = jump to an end, lParam = direction
 static const UINT kLayersReady = WM_APP + 3; // a PSD has been composited again
 static const UINT kMediaFrame = WM_APP + 4; // a new video frame or playback time
@@ -475,14 +476,6 @@ static SIZE FitSize(SIZE img, SIZE box)
 static SIZE Scaled(double w, double h, double scale)
 {
     return { std::max(1L, (LONG)(w * scale + 0.5)), std::max(1L, (LONG)(h * scale + 0.5)) };
-}
-
-// The zoomed size: the image scaled to cover the whole area.
-static SIZE ZoomSize(SIZE source, const RECT& area)
-{
-    return Scaled(source.cx, source.cy,
-                  std::max((double)Width(area) / source.cx,
-                           (double)Height(area) / source.cy));
 }
 
 // ================================================================ PDF (pdfium.dll)
@@ -1069,7 +1062,7 @@ static const UINT32 kD2dNearest = 0, kD2dLinear = 1;
 static const UINT32 kD2dHighQualityCubic = 5; // D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
 static const UINT32 kD2dSourceOver = 0; // D2D1_COMPOSITE_MODE_SOURCE_OVER
 static const UINT32 kD2dAliased = 1; // primitive edges only; no seams between tiles
-static const UINT32 kD2dPresentVsync = 0; // D2D1_PRESENT_OPTIONS_NONE
+static const UINT32 kD2dPresentImmediately = 2;
 static const HRESULT kD2dRecreateTarget = (HRESULT)0x8899000CL;
 
 template <class R, class... A>
@@ -1171,8 +1164,7 @@ struct D2dImage {
 
     // Draws into 'dst' (the box after rotation). Call between Begin and End.
     // With a device context the GPU prefilters when shrinking and uses cubic
-    // filtering when enlarging, both fitted and zoomed. 'context' may be null,
-    // in which case the bilinear sampler is used as a fallback.
+    // filtering when enlarging; 'context' may be null.
     void Draw(void* target, void* context, const RECT& dst, int rotation) const
     {
         const float cx = (dst.left + dst.right) * 0.5f;
@@ -1266,7 +1258,7 @@ struct D2dSurface {
         // 96 DPI, so that one unit is one pixel.
         const D2dTargetProps props =
             { 0, { kDxgiBgra, kD2dPremultiplied }, 96.0f, 96.0f, 0, 0 };
-        const D2dHwndProps hwndProps = { hwnd, wanted, kD2dPresentVsync };
+        const D2dHwndProps hwndProps = { hwnd, wanted, kD2dPresentImmediately };
         void* created = nullptr;
         if (FAILED(ComCall<HRESULT>(factory, kFactoryCreateHwndTarget,
                                     &props, &hwndProps, &created)) || !created)
@@ -3584,7 +3576,7 @@ struct Viewer {
     // Rendering
     D2dPtr factory; // used by this window's thread only
     bool rendering = false; // guards against re-entry from window messages
-    D2dSurface main; // the viewer window, also used for zoom
+    D2dSurface main, overlay; // viewer window and zoom window
     HDC uiDc = nullptr; // offscreen UI bitmap, present only while UI is visible
     HBITMAP uiDib = nullptr;
     HGDIOBJ uiOld = nullptr;
@@ -3606,8 +3598,8 @@ struct Viewer {
     RECT view = {}; // the fitted image, client coordinates
     std::wstring toast; // short centered text
     bool zooming = false; // true while the button is held
-    bool unclipped = false; // the window region was lifted for zoom
-    int panX = 0, panY = 0; // zoomed image offset in the window (never > 0)
+    HWND zoom = nullptr; // fullscreen overlay, only while zooming
+    int panX = 0, panY = 0; // zoomed image offset on the screen (never > 0)
 
     // Media bar
     RECT bar = {}, track = {}; // empty while hidden
@@ -3633,6 +3625,12 @@ static Session* Doc(const Viewer* v) { return v->inner ? v->inner.get() : v->ses
 static Viewer* ViewerData(HWND hwnd)
 {
     return hwnd ? reinterpret_cast<Viewer*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA)) : nullptr;
+}
+
+// The viewer window a zoom overlay belongs to.
+static HWND ZoomOwner(HWND zoom)
+{
+    return reinterpret_cast<HWND>(GetWindowLongPtrW(zoom, GWLP_USERDATA));
 }
 
 // Repaint of the media only; the UI texture is kept.
@@ -3822,8 +3820,7 @@ static void ClipFrame(HWND hwnd, const Viewer* v)
     if (!target) return;
 
     RECT area = {};
-    if (v->zooming) GetClientRect(hwnd, &area); // zoom uses the whole window
-    else if (!IsRectEmpty(&v->view) || !v->message.empty()) area = OverlayArea(hwnd, v);
+    if (!IsRectEmpty(&v->view) || !v->message.empty()) area = OverlayArea(hwnd, v);
     if (!docked) {
         if (IsRectEmpty(&area)) return;
         MapWindowPoints(hwnd, nullptr, reinterpret_cast<POINT*>(&area), 2);
@@ -4230,33 +4227,16 @@ static void Render(HWND hwnd, Viewer* v)
     D2dSurface& s = v->main;
     if (s.Prepare(v->factory.get(), hwnd, changed)) {
         if (changed) v->uiDirty = true;
-        const bool zooming = v->zooming && v->shown &&
-                             v->shown->source.cx > 0 && v->shown->source.cy > 0;
-        // The UI is hidden while zooming; it stays dirty until the zoom ends.
-        if (v->uiDirty && !zooming) UpdateOverlay(hwnd, v);
+        if (v->uiDirty) UpdateOverlay(hwnd, v);
         s.Begin();
         bool drawn = false;
         if (picture && s.frame.Upload(s.target.get(), s.limit, *v->shown)) {
-            RECT dst = v->view;
-            if (zooming) {
-                RECT client = {};
-                GetClientRect(hwnd, &client);
-                const SIZE zoomSize = ZoomSize(v->shown->source, client);
-                dst = { v->panX, v->panY, v->panX + zoomSize.cx, v->panY + zoomSize.cy };
-            }
-            s.frame.Draw(s.target.get(), s.context.get(), dst, v->shown->rotation);
+            s.frame.Draw(s.target.get(), s.context.get(), v->view, v->shown->rotation);
             drawn = true;
         }
-        if (!zooming && s.ui && !v->boxes.empty()) s.DrawUi();
-        if (!s.End()) {
-            v->uiDirty = true;
-        } else {
-            onScreen = drawn;
-            if (!v->zooming && v->unclipped) { // the fitted picture is up again
-                v->unclipped = false;
-                ClipFrame(hwnd, v);
-            }
-        }
+        if (s.ui && !v->boxes.empty()) s.DrawUi();
+        if (!s.End()) v->uiDirty = true;
+        else onScreen = drawn;
     }
     v->rendering = false;
     if (onScreen) {
@@ -4265,31 +4245,97 @@ static void Render(HWND hwnd, Viewer* v)
     }
 }
 
+// Draws the zoom overlay. The pixels are scaled by the GPU.
+static void RenderZoom(HWND zoom, Viewer* v)
+{
+    if (!v->factory || !v->zooming || !v->shown) return;
+    RECT screen;
+    GetClientRect(zoom, &screen);
+    bool changed = false;
+    D2dSurface& surface = v->overlay;
+    if (IsRectEmpty(&screen) || !surface.Prepare(v->factory.get(), zoom, changed)) return;
+    const SIZE source = v->shown->source;
+    if (source.cx <= 0 || source.cy <= 0) return;
+    const SIZE s = Scaled(source.cx, source.cy,
+                          std::max((double)Width(screen) / source.cx,
+                                   (double)Height(screen) / source.cy));
+    surface.Begin();
+    if (surface.frame.Upload(surface.target.get(), surface.limit, *v->shown))
+        surface.frame.Draw(surface.target.get(), surface.context.get(),
+                           { v->panX, v->panY, v->panX + s.cx, v->panY + s.cy },
+                           v->shown->rotation);
+    surface.End();
+}
+
 // ================================================================ Fullscreen zoom
 
-// Maps the cursor position in the window to the zoomed image offset.
+// Maps the cursor position on the screen to the zoomed image offset.
 // force repaints even if the offset is unchanged (new zoom or new page).
-static void UpdateZoom(HWND hwnd, Viewer* v, POINT cursorClient, bool force = false)
+static void UpdateZoom(Viewer* v, bool force = false)
 {
-    if (!v->zooming || !v->shown) return;
-    RECT screen = {};
-    GetClientRect(hwnd, &screen);
+    if (!v->zooming || !v->zoom || !v->shown) return;
+    RECT screen;
+    GetWindowRect(v->zoom, &screen); // the monitor rectangle it was created with
     const SIZE source = v->shown->source;
     if (IsRectEmpty(&screen) || source.cx <= 0 || source.cy <= 0) return;
 
-    const SIZE s = ZoomSize(source, screen);
+    const SIZE s = Scaled(source.cx, source.cy,
+                          std::max((double)Width(screen) / source.cx,
+                                   (double)Height(screen) / source.cy));
+    POINT p;
+    GetCursorPos(&p);
     auto pan = [](int position, int span, int size) {
         const double t = std::clamp((double)position / std::max(1, span - 1), 0.0, 1.0);
         return -(int)(t * std::max(0, size - span) + 0.5);
     };
-    const int px = pan(cursorClient.x, Width(screen), s.cx);
-    const int py = pan(cursorClient.y, Height(screen), s.cy);
+    const int px = pan(p.x - screen.left, Width(screen), s.cx);
+    const int py = pan(p.y - screen.top, Height(screen), s.cy);
 
     if (force || px != v->panX || py != v->panY) {
         v->panX = px;
         v->panY = py;
-        Repaint(hwnd); // mouse moves coalesce into one paint
+        Repaint(v->zoom); // mouse moves coalesce into one paint
     }
+}
+
+static LRESULT CALLBACK ZoomProc(HWND zoom, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_NCCREATE) {
+        // Remember which viewer this overlay belongs to.
+        CREATESTRUCTW* create = reinterpret_cast<CREATESTRUCTW*>(lp);
+        SetWindowLongPtrW(zoom, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        return DefWindowProcW(zoom, msg, wp, lp);
+    }
+    const HWND viewer = ZoomOwner(zoom);
+    Viewer* v = ViewerData(viewer);
+
+    switch (msg) {
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_MOUSEWHEEL:
+        if (viewer) return SendMessageW(viewer, msg, wp, lp);
+        break;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        BeginPaint(zoom, &ps);
+        if (v && v->zoom == zoom) {
+            try { RenderZoom(zoom, v); } catch (...) {}
+        }
+        EndPaint(zoom, &ps);
+        return 0;
+    }
+    case WM_DESTROY:
+        // Also covers Windows destroying the overlay along with its owner.
+        if (v && v->overlay.window == zoom) v->overlay.Reset();
+        break;
+    case WM_NCDESTROY:
+        if (v && v->zoom == zoom) v->zoom = nullptr;
+        break;
+    }
+    return DefWindowProcW(zoom, msg, wp, lp);
 }
 
 static void EndZoom(HWND hwnd, Viewer* v)
@@ -4297,8 +4343,11 @@ static void EndZoom(HWND hwnd, Viewer* v)
     // Cleared first: ReleaseCapture sends WM_CAPTURECHANGED straight back to us.
     v->zooming = false;
     v->panX = v->panY = 0;
+    HWND zoom = v->zoom;
+    v->zoom = nullptr;
+    if (zoom) DestroyWindow(zoom);
     if (GetCapture() == hwnd) ReleaseCapture();
-    Repaint(hwnd); // Render restores the window region afterwards
+    Repaint(hwnd);
 }
 
 // True only if the click and the cursor are both on the visible media of this window.
@@ -4320,12 +4369,19 @@ static void BeginZoom(HWND hwnd, Viewer* v, POINT click)
     HWND root = GetAncestor(hwnd, GA_ROOT);
     if (GetForegroundWindow() != root) SetForegroundWindow(root);
 
+    const RECT screen = MonitorRect(hwnd);
+    v->zoom = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                              kZoomClass, L"", WS_POPUP,
+                              screen.left, screen.top, Width(screen), Height(screen),
+                              root, nullptr, g_module, hwnd);
+    if (!v->zoom) return;
+    DwmSet(v->zoom, kDwmNoTransitions, TRUE);
+
     v->zooming = true;
-    v->unclipped = true;
     SetCapture(hwnd);
-    UpdateZoom(hwnd, v, ClientCursor(hwnd), true);
-    ClipFrame(hwnd, v); // lifts the region
-    UpdateWindow(hwnd);
+    ShowWindow(v->zoom, SW_SHOWNOACTIVATE);
+    UpdateZoom(v, true);
+    if (v->zoom) UpdateWindow(v->zoom); // no blank overlay on the first frame
 }
 
 // ================================================================ Animation
@@ -4367,7 +4423,8 @@ static void NextFrame(HWND hwnd, Viewer* v)
     anim.Take(pic.full, duration); // the old buffer is reused
     pic.revision = NextRevision();
     ScheduleFrame(hwnd, v, duration);
-    RepaintNow(hwnd); // fitted or zoomed, according to v->zooming
+    // While zoomed, the viewer is fully covered, so only the overlay is painted.
+    RepaintNow(v->zoom ? v->zoom : hwnd);
 }
 
 // ================================================================ Input gate
@@ -4516,7 +4573,7 @@ static void Display(HWND hwnd, Viewer* v, std::shared_ptr<Picture> picture)
     StartAnimation(hwnd, v);
     LockView(hwnd, v);
     NotifySize(hwnd, v); // before painting; a resize arrives as WM_SIZE
-    UpdateZoom(hwnd, v, ClientCursor(hwnd), true);
+    UpdateZoom(v, true);
     RedrawNow(hwnd);
 }
 
@@ -4831,6 +4888,7 @@ static HWND ViewerFor(HWND target)
     wchar_t cls[64] = {};
     GetClassNameW(target, cls, 64);
     if (lstrcmpW(cls, kClass) == 0) return target;
+    if (lstrcmpW(cls, kZoomClass) == 0) return ZoomOwner(target);
     if (SameName(cls, L"Edit")) return nullptr;
 
     HWND root = GetAncestor(target, GA_ROOT);
@@ -4971,7 +5029,7 @@ static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
 static void Relayout(HWND hwnd, Viewer* v)
 {
     LockView(hwnd, v);
-    UpdateZoom(hwnd, v, ClientCursor(hwnd));
+    UpdateZoom(v);
     Redraw(hwnd);
 }
 
@@ -5013,7 +5071,7 @@ static void OnMediaFrame(HWND hwnd, Viewer* v)
             LockView(hwnd, v);
             if (first) NotifySize(hwnd, v);
         }
-        UpdateZoom(hwnd, v, ClientCursor(hwnd), true);
+        UpdateZoom(v, true);
         if (first) {
             ShowCounter(hwnd, v); // the idle time starts with the picture
         }
@@ -5023,7 +5081,7 @@ static void OnMediaFrame(HWND hwnd, Viewer* v)
         v->uiDirty = true;
         repaint = true;
     }
-    if (repaint && !v->zooming) Repaint(hwnd); // UpdateZoom repaints while zoomed
+    if (repaint && !v->zoom) Repaint(hwnd); // EndZoom repaints the covered viewer
 }
 
 static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -5110,7 +5168,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             v->shown = std::move(picture);
             v->message.clear();
             LockView(hwnd, v);
-            UpdateZoom(hwnd, v, ClientCursor(hwnd), true);
+            UpdateZoom(v, true);
             Redraw(hwnd);
         }
         return 0;
@@ -5238,7 +5296,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (now.x == v->last.x && now.y == v->last.y) return 0;
         v->last = now;
         if (v->zooming) {
-            UpdateZoom(hwnd, v, { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) });
+            UpdateZoom(v);
         } else {
             ShowPanel(hwnd, v);
             UpdateWindow(hwnd); // the panel must exist before the next click
@@ -5303,6 +5361,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         Clear(hwnd, v);
         v->retired.clear(); // waits for the threads before the DLL can unload
         v->retiredMedia.clear();
+        v->overlay.Reset();
         v->main.Reset();
         v->factory.reset();
         return 0;
@@ -5398,6 +5457,10 @@ PLUGIN_EXPORT HWND DVP_CreateViewer(HWND parent, LPRECT rc, DWORD)
     wc.lpszClassName = kClass;
     RegisterClassW(&wc);
 
+    wc.lpfnWndProc = ZoomProc;
+    wc.lpszClassName = kZoomClass;
+    RegisterClassW(&wc);
+
     // Clips siblings, so a covered toolbar area is not painted over by the viewer's peers.
     return CreateWindowExW(0, kClass, L"", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
                            rc->left, rc->top, Width(*rc), Height(*rc),
@@ -5411,6 +5474,7 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
         DisableThreadLibraryCalls(instance);
     } else if (reason == DLL_PROCESS_DETACH && !reserved) {
         UnregisterClassW(kClass, instance);
+        UnregisterClassW(kZoomClass, instance);
     }
     return TRUE;
 }
