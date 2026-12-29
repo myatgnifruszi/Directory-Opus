@@ -1465,6 +1465,88 @@ static int BlendChannel(uint32_t mode, int b, int s)
     }
 }
 
+#ifdef VIEWER_SSE2
+// Div255 on eight 16-bit values, each at most 255 * 255.
+static inline __m128i Div255x8(__m128i x)
+{
+    const __m128i sum = _mm_add_epi16(_mm_add_epi16(x, _mm_set1_epi16(1)),
+                                      _mm_srli_epi16(x, 8));
+    return _mm_srli_epi16(sum, 8);
+}
+
+// Normal "over" for two premultiplied pixels widened to 16 bits per channel.
+// 's' is scaled by the opacity in place; returns what remains of 'd'.
+static inline __m128i OverHalf(__m128i& s, __m128i d, __m128i opacity)
+{
+    s = Div255x8(_mm_mullo_epi16(s, opacity));
+    const __m128i a = _mm_shufflehi_epi16(_mm_shufflelo_epi16(s, 0xFF), 0xFF);
+    return Div255x8(_mm_mullo_epi16(d, _mm_sub_epi16(_mm_set1_epi16(255), a)));
+}
+#endif
+
+// Normal mode, not atop: one row of premultiplied "over".
+static void BlendNormalRow(BYTE* d, const BYTE* s, int count, unsigned opacity)
+{
+#ifdef VIEWER_SSE2
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i ones = _mm_set1_epi8(-1);
+    const __m128i op = _mm_set1_epi16((short)opacity);
+    for (; count >= 4; count -= 4, s += 16, d += 16) {
+        const __m128i src = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s));
+        if ((_mm_movemask_epi8(_mm_cmpeq_epi8(src, zero)) & 0x8888) == 0x8888)
+            continue; // all transparent
+        __m128i* const to = reinterpret_cast<__m128i*>(d);
+        if (opacity == 255 &&
+            (_mm_movemask_epi8(_mm_cmpeq_epi8(src, ones)) & 0x8888) == 0x8888) {
+            _mm_storeu_si128(to, src); // all opaque
+            continue;
+        }
+        const __m128i under = _mm_loadu_si128(to);
+        __m128i lo = _mm_unpacklo_epi8(src, zero), hi = _mm_unpackhi_epi8(src, zero);
+        const __m128i dlo = OverHalf(lo, _mm_unpacklo_epi8(under, zero), op);
+        const __m128i dhi = OverHalf(hi, _mm_unpackhi_epi8(under, zero), op);
+        _mm_storeu_si128(to, _mm_adds_epu8(_mm_packus_epi16(lo, hi),
+                                           _mm_packus_epi16(dlo, dhi)));
+    }
+#endif
+    for (; count > 0; --count, s += 4, d += 4) {
+        const unsigned as = Div255(s[3] * opacity);
+        if (!as) continue;
+        if (as == 255) {
+            memcpy(d, s, 4);
+            continue;
+        }
+        const unsigned keep = 255 - as;
+        for (int k = 0; k < 4; ++k)
+            d[k] = (BYTE)std::min(255u, Div255(s[k] * opacity) + Div255(d[k] * keep));
+    }
+}
+
+// One row of any other blend mode, or of a clipping ('atop') layer.
+template <bool kAtop>
+static void BlendModeRow(BYTE* d, const BYTE* s, int count, uint32_t mode,
+                         unsigned opacity)
+{
+    for (; count > 0; --count, s += 4, d += 4) {
+        const unsigned as = Div255(s[3] * opacity);
+        if (!as) continue;
+        const unsigned ab = d[3];
+        if constexpr (kAtop) {
+            if (!ab) continue;
+        }
+        for (int k = 0; k < 3; ++k) {
+            const unsigned ps = Div255(s[k] * opacity);
+            unsigned value = Div255(d[k] * (255 - as));
+            const int cs = (int)std::min(255u, ps * 255 / as);
+            const int cb = ab ? (int)std::min(255u, d[k] * 255u / ab) : 0;
+            value += Div255(Div255(as * ab) * BlendChannel(mode, cb, cs));
+            if constexpr (!kAtop) value += Div255(ps * (255 - ab));
+            d[k] = (BYTE)std::min(255u, value);
+        }
+        if constexpr (!kAtop) d[3] = (BYTE)std::min(255u, as + Div255(ab * (255 - as)));
+    }
+}
+
 // Composites premultiplied src onto premultiplied dst at (left, top).
 // 'atop' is used for clipping layers: the destination keeps its own transparency.
 static void BlendOnto(Image& dst, const Image& src, int left, int top, uint32_t mode,
@@ -1473,35 +1555,15 @@ static void BlendOnto(Image& dst, const Image& src, int left, int top, uint32_t 
     const int x0 = std::max(0, left), y0 = std::max(0, top);
     const int x1 = std::min(dst.width, left + src.width);
     const int y1 = std::min(dst.height, top + src.height);
+    if (x0 >= x1 || y0 >= y1 || !opacity) return;
     const bool normal = mode == Tag("norm") && !atop;
 
     for (int y = y0; y < y1; ++y) {
         const BYTE* s = &src.pixels[((size_t)(y - top) * src.width + (x0 - left)) * 4];
         BYTE* d = &dst.pixels[((size_t)y * dst.width + x0) * 4];
-        for (int x = x0; x < x1; ++x, s += 4, d += 4) {
-            const unsigned as = Div255(s[3] * opacity);
-            if (!as) continue;
-            const unsigned ab = d[3];
-            if (atop && !ab) continue;
-            if (normal && as == 255) { // opaque source simply replaces the pixel
-                memcpy(d, s, 4);
-                continue;
-            }
-            for (int k = 0; k < 3; ++k) {
-                const unsigned ps = Div255(s[k] * opacity);
-                unsigned value = Div255(d[k] * (255 - as));
-                if (normal) {
-                    value += ps;
-                } else {
-                    const int cs = (int)std::min(255u, ps * 255 / as);
-                    const int cb = ab ? (int)std::min(255u, d[k] * 255u / ab) : 0;
-                    value += Div255(Div255(as * ab) * BlendChannel(mode, cb, cs));
-                    if (!atop) value += Div255(ps * (255 - ab));
-                }
-                d[k] = (BYTE)std::min(255u, value);
-            }
-            if (!atop) d[3] = (BYTE)std::min(255u, as + Div255(ab * (255 - as)));
-        }
+        if (normal) BlendNormalRow(d, s, x1 - x0, opacity);
+        else if (atop) BlendModeRow<true>(d, s, x1 - x0, mode, opacity);
+        else BlendModeRow<false>(d, s, x1 - x0, mode, opacity);
     }
 }
 
@@ -1544,6 +1606,11 @@ struct PsdDocument {
     double scale = 1.0; // canvas to output
     SIZE out = {};
 
+    // Scratch buffers and decoded layers, used by the one rendering thread.
+    mutable std::vector<uint8_t> workBuf, pixelBuf, maskBuf;
+    mutable std::vector<PsdPatch> cachedPatches;
+    mutable std::vector<uint8_t> cacheState; // 0 = uncached, 1 = decoded, 2 = empty
+
     PsdDocument() = default;
     PsdDocument(const PsdDocument&) = delete;
     PsdDocument& operator=(const PsdDocument&) = delete;
@@ -1573,6 +1640,9 @@ struct PsdDocument {
 
         layers.resize(info.layerCount);
         children.resize((size_t)info.layerCount + 1);
+        cachedPatches.clear();
+        cachedPatches.resize(info.layerCount);
+        cacheState.assign(info.layerCount, 0);
         for (uint32_t i = 0; i < info.layerCount; ++i) {
             PsdLayer& layer = layers[i];
             if (!api.layerInfo(handle, i, &layer.info)) return false;
@@ -1622,11 +1692,13 @@ struct PsdDocument {
         if (w > 0 && h > 0) {
             size_t need = 0;
             if (!SizeAllowed(w, h) || !GetPsd().layerWork(handle, i, &need)) return;
-            std::vector<uint8_t> work(need);
-            mask.pixels.resize((size_t)(w * h));
-            if (!decode(handle, i, mask.pixels.data(), mask.pixels.size(), (size_t)w,
-                        work.data(), work.size(), nullptr, nullptr))
+            workBuf.resize(need);
+            maskBuf.assign((size_t)(w * h), 0);
+            if (!decode(handle, i, maskBuf.data(), maskBuf.size(), (size_t)w,
+                        workBuf.data(), workBuf.size(), nullptr, nullptr))
                 return;
+            // The mask owns a copy: group masks outlive later decodes.
+            mask.pixels.assign(maskBuf.begin(), maskBuf.end());
         }
         masks.push_back(std::move(mask));
     }
@@ -1659,33 +1731,57 @@ struct PsdDocument {
         return Coverage(masks, (int)((x + 0.5) / scale), (int)((y + 0.5) / scale));
     }
 
-    // Decodes a layer: cropped to the canvas, masked, and sampled to the output size
-    // by nearest neighbor. Fails for layers without pixels, such as adjustment layers.
-    bool Patch(int i, PsdPatch& patch, const StopFlag& stop) const
+    // Writes one premultiplied pixel from a straight-alpha source and final alpha.
+    static void Premultiply(BYTE* d, const BYTE* s, unsigned a)
     {
+        if (a == 255) {
+            memcpy(d, s, 4);
+        } else if (!a) {
+            memset(d, 0, 4);
+        } else {
+            for (int k = 0; k < 3; ++k) d[k] = (BYTE)Div255(s[k] * a);
+            d[3] = (BYTE)a;
+        }
+    }
+
+    // Decodes a layer once: cropped to the canvas, masked, and sampled to the output
+    // size by nearest neighbor. Fails for layers without pixels.
+    bool Patch(int i, const PsdPatch*& outPatch, const StopFlag& stop) const
+    {
+        if (cacheState[i] == 1) {
+            outPatch = &cachedPatches[i];
+            return true;
+        }
+        if (cacheState[i] == 2 || stop) return false;
+        auto empty = [this, i] {
+            cacheState[i] = 2;
+            return false;
+        };
+
         const PsdLayerInfo& n = layers[i].info;
         const long long w = (long long)n.right - n.left, h = (long long)n.bottom - n.top;
         const RECT canvas = { 0, 0, width, height };
         const RECT bounds = { n.left, n.top, n.right, n.bottom };
         RECT crop;
-        if (stop || !SizeAllowed(w, h) || !IntersectRect(&crop, &canvas, &bounds))
-            return false;
+        if (!SizeAllowed(w, h) || !IntersectRect(&crop, &canvas, &bounds))
+            return empty();
 
         size_t need = 0;
-        Image whole;
-        if (!GetPsd().layerWork(handle, i, &need) || !whole.Allocate(w, h)) return false;
-        std::vector<uint8_t> work(need);
-        if (!GetPsd().layer(handle, i, whole.pixels.data(), whole.pixels.size(),
-                            (size_t)w * 4, work.data(), work.size(), nullptr, nullptr))
-            return false;
+        if (!GetPsd().layerWork(handle, i, &need)) return empty();
+        workBuf.resize(need);
+        pixelBuf.assign((size_t)(w * h) * 4, 0);
+        if (!GetPsd().layer(handle, i, pixelBuf.data(), pixelBuf.size(), (size_t)w * 4,
+                            workBuf.data(), workBuf.size(), nullptr, nullptr))
+            return empty();
 
         const std::vector<PsdMask> masks = Masks(i);
+        PsdPatch patch;
         patch.x = (int)(crop.left * scale + 0.5);
         patch.y = (int)(crop.top * scale + 0.5);
         if (!patch.image.Allocate(
                 std::max(1, (int)(crop.right * scale + 0.5) - patch.x),
                 std::max(1, (int)(crop.bottom * scale + 0.5) - patch.y)))
-            return false;
+            return empty();
 
         std::vector<int> columns((size_t)patch.image.width);
         for (int x = 0; x < patch.image.width; ++x)
@@ -1693,19 +1789,28 @@ struct PsdDocument {
                                     (int)crop.left, (int)crop.right - 1);
         BYTE* d = patch.image.pixels.data();
         for (int y = 0; y < patch.image.height; ++y) {
-            if (stop) return false;
+            if (stop) return false; // stays uncached
             const int cy = std::clamp((int)((patch.y + y + 0.5) / scale),
                                       (int)crop.top, (int)crop.bottom - 1);
-            const BYTE* row = &whole.pixels[(size_t)(cy - n.top) * (size_t)w * 4];
-            for (int x = 0; x < patch.image.width; ++x, d += 4) {
-                const int cx = columns[x];
-                const BYTE* s = row + (size_t)(cx - n.left) * 4;
-                unsigned a = s[3];
-                if (!masks.empty()) a = Div255(a * Coverage(masks, cx, cy));
-                for (int k = 0; k < 3; ++k) d[k] = (BYTE)Div255(s[k] * a);
-                d[3] = (BYTE)a;
+            const BYTE* row = &pixelBuf[(size_t)(cy - n.top) * (size_t)w * 4];
+            if (masks.empty()) {
+                for (int x = 0; x < patch.image.width; ++x, d += 4) {
+                    const BYTE* s = row + (size_t)(columns[x] - n.left) * 4;
+                    Premultiply(d, s, s[3]);
+                }
+            } else {
+                for (int x = 0; x < patch.image.width; ++x, d += 4) {
+                    const int cx = columns[x];
+                    const BYTE* s = row + (size_t)(cx - n.left) * 4;
+                    unsigned a = s[3];
+                    if (a) a = Div255(a * Coverage(masks, cx, cy));
+                    Premultiply(d, s, a);
+                }
             }
         }
+        cachedPatches[i] = std::move(patch);
+        cacheState[i] = 1;
+        outPatch = &cachedPatches[i];
         return true;
     }
 
@@ -1713,9 +1818,9 @@ struct PsdDocument {
     void DrawLayer(int i, Image& into, uint32_t mode, unsigned opacity, bool atop,
                    const StopFlag& stop) const
     {
-        PsdPatch patch;
+        const PsdPatch* patch = nullptr;
         if (Patch(i, patch, stop))
-            BlendOnto(into, patch.image, patch.x, patch.y, mode, opacity, atop);
+            BlendOnto(into, patch->image, patch->x, patch->y, mode, opacity, atop);
     }
 
     // Mixes 'changed' into 'canvas' by opacity and masks. Used for pass-through groups
@@ -1760,6 +1865,31 @@ struct PsdDocument {
         return true;
     }
 
+    // True if drawing the group's content straight onto the backdrop looks the same
+    // as isolating it first: nothing visible in it blends with what lies below.
+    bool BlendsNormally(int parent, const std::vector<char>& visible) const
+    {
+        const std::vector<int>& list = children[(size_t)(parent + 1)];
+        for (size_t j = 0; j < list.size();) {
+            const int base = list[j];
+            size_t end = j + 1;
+            bool clipped = false;
+            for (; end < list.size() && layers[list[end]].info.clipping; ++end)
+                clipped = clipped || visible[list[end]] != 0;
+            j = end;
+            if (!visible[base]) continue;
+
+            const PsdLayer& layer = layers[base];
+            if (layer.Group() && layer.info.passThrough && !clipped) {
+                if (!BlendsNormally(base, visible)) return false;
+            } else if (layer.info.blend != Tag("norm") &&
+                       !(layer.Group() && layer.info.blend == Tag("pass"))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     bool RenderGroup(int parent, Image& canvas, const std::vector<char>& visible,
                      const StopFlag& stop) const
     {
@@ -1793,6 +1923,14 @@ struct PsdDocument {
                     if (!RenderGroup(base, changed, visible, stop)) return false;
                     Mix(canvas, changed, layer.info.opacity, masks);
                 }
+                continue;
+            }
+
+            // A plain Normal group needs no temporary canvas.
+            if (!clipped && layer.info.opacity == 255 && layer.info.blend == Tag("norm") &&
+                !layer.info.hasUserMask && !layer.info.hasVectorMask &&
+                BlendsNormally(base, visible)) {
+                if (!RenderGroup(base, canvas, visible, stop)) return false;
                 continue;
             }
 
