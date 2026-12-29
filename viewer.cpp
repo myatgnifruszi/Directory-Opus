@@ -1034,6 +1034,7 @@ struct D2dBitmapProps {
 };
 
 enum D2dSlot {
+    kComQueryInterface = 0,
     kComRelease = 2,
     // ID2D1Factory
     kFactoryCreateHwndTarget = 14,
@@ -1048,12 +1049,16 @@ enum D2dSlot {
     kTargetGetMaxBitmapSize = 55,
     kTargetResize = 58,
     // ID2D1Bitmap
-    kBitmapCopyFromMemory = 10
+    kBitmapCopyFromMemory = 10,
+    // ID2D1DeviceContext
+    kCtxDrawImage = 83
 };
 
 static const UINT32 kDxgiBgra = 87; // DXGI_FORMAT_B8G8R8A8_UNORM
 static const UINT32 kD2dPremultiplied = 1, kD2dIgnoreAlpha = 3;
 static const UINT32 kD2dNearest = 0, kD2dLinear = 1;
+static const UINT32 kD2dHighQualityCubic = 5; // D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
+static const UINT32 kD2dSourceOver = 0; // D2D1_COMPOSITE_MODE_SOURCE_OVER
 static const UINT32 kD2dAliased = 1; // primitive edges only; no seams between tiles
 static const UINT32 kD2dPresentImmediately = 2;
 static const HRESULT kD2dRecreateTarget = (HRESULT)0x8899000CL;
@@ -1156,7 +1161,9 @@ struct D2dImage {
     }
 
     // Draws into 'dst' (the box after rotation). Call between Begin and End.
-    void Draw(void* target, const RECT& dst, int rotation) const
+    // With a device context the GPU prefilters when shrinking and uses cubic
+    // filtering when enlarging; 'context' may be null.
+    void Draw(void* target, void* context, const RECT& dst, int rotation) const
     {
         const float cx = (dst.left + dst.right) * 0.5f;
         const float cy = (dst.top + dst.bottom) * 0.5f;
@@ -1168,14 +1175,30 @@ struct D2dImage {
         const float s = rotation == 90 ? 1.0f : rotation == 270 ? -1.0f : 0.0f;
         const D2dMatrix turn = { c, s, -s, c,
                                  cx - c * cx + s * cy, cy - s * cx - c * cy };
-        ComCall<void>(target, kTargetSetTransform, &turn);
-        for (const Tile& t : tiles) {
-            const D2dRectF to = { left + t.area.left * w / width,
-                                  top + t.area.top * h / height,
-                                  left + t.area.right * w / width,
-                                  top + t.area.bottom * h / height };
-            ComCall<void>(target, kTargetDrawBitmap, t.bitmap.get(), &to, 1.0f,
-                          kD2dLinear, (const D2dRectF*)nullptr);
+        if (context) {
+            const float sx = w / width, sy = h / height;
+            for (const Tile& t : tiles) {
+                // Tile offset, then scale, then the turn about the center.
+                const float x = left + t.area.left * sx, y = top + t.area.top * sy;
+                const D2dMatrix place = { c * sx, s * sx, -s * sy, c * sy,
+                                          c * x - s * y + turn.dx,
+                                          s * x + c * y + turn.dy };
+                ComCall<void>(target, kTargetSetTransform, &place);
+                ComCall<void>(context, kCtxDrawImage, t.bitmap.get(),
+                              (const void*)nullptr /* offset */,
+                              (const D2dRectF*)nullptr /* whole tile */,
+                              kD2dHighQualityCubic, kD2dSourceOver);
+            }
+        } else {
+            ComCall<void>(target, kTargetSetTransform, &turn);
+            for (const Tile& t : tiles) {
+                const D2dRectF to = { left + t.area.left * w / width,
+                                      top + t.area.top * h / height,
+                                      left + t.area.right * w / width,
+                                      top + t.area.bottom * h / height };
+                ComCall<void>(target, kTargetDrawBitmap, t.bitmap.get(), &to, 1.0f,
+                              kD2dLinear, (const D2dRectF*)nullptr);
+            }
         }
         const D2dMatrix identity = { 1, 0, 0, 1, 0, 0 };
         ComCall<void>(target, kTargetSetTransform, &identity);
@@ -1186,6 +1209,7 @@ struct D2dImage {
 struct D2dSurface {
     HWND window = nullptr;
     D2dPtr target;
+    D2dPtr context; // ID2D1DeviceContext of 'target'; null if unavailable
     SIZE size = {};
     int limit = 4096;
     D2dImage frame;
@@ -1202,6 +1226,7 @@ struct D2dSurface {
     {
         frame.Reset();
         DropUi();
+        context.reset();
         target.reset();
         window = nullptr;
         size = {};
@@ -1237,6 +1262,13 @@ struct D2dSurface {
                                     &props, &hwndProps, &created)) || !created)
             return false;
         target.reset(created);
+        static const GUID contextIid = // ID2D1DeviceContext
+            { 0xe8f7fe7a, 0x191c, 0x466d,
+              { 0xad, 0x95, 0x97, 0x56, 0x78, 0xbd, 0xa9, 0x98 } };
+        void* queried = nullptr;
+        if (SUCCEEDED(ComCall<HRESULT>(created, kComQueryInterface,
+                                       &contextIid, &queried)))
+            context.reset(queried);
         window = hwnd;
         const UINT32 most = ComCall<UINT32>(target.get(), kTargetGetMaxBitmapSize);
         limit = most ? (int)std::min<UINT32>(most, 65536) : 4096;
@@ -3987,7 +4019,7 @@ static void Render(HWND hwnd, Viewer* v)
         if (v->uiDirty) UpdateOverlay(hwnd, v);
         s.Begin();
         if (picture && s.frame.Upload(s.target.get(), s.limit, *v->shown))
-            s.frame.Draw(s.target.get(), v->view, v->shown->rotation);
+            s.frame.Draw(s.target.get(), s.context.get(), v->view, v->shown->rotation);
         if (s.ui && !v->boxes.empty()) s.DrawUi();
         if (!s.End()) v->uiDirty = true;
     }
@@ -4010,7 +4042,7 @@ static void RenderZoom(HWND zoom, Viewer* v)
                                    (double)Height(screen) / source.cy));
     surface.Begin();
     if (surface.frame.Upload(surface.target.get(), surface.limit, *v->shown))
-        surface.frame.Draw(surface.target.get(),
+        surface.frame.Draw(surface.target.get(), surface.context.get(),
                            { v->panX, v->panY, v->panX + s.cx, v->panY + s.cy },
                            v->shown->rotation);
     surface.End();
