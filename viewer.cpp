@@ -4216,7 +4216,7 @@ struct InputGate {
     WPARAM heldKey = 0; // the step key held down, 0 for none
     DWORD turnStart = 0; // when the next file was requested from Opus
     int turning = 0; // direction of that request: -1, +1, or 0 for none
-    int queued = 0; // net taps and notches still to be carried out
+    int nextDir = 0; // latest step still to be carried out: -1, +1, or 0 for none
 };
 static thread_local InputGate t_gate;
 
@@ -4241,14 +4241,14 @@ static bool AnyTurn() { return Turning(-1) || Turning(1); }
 // True if an auto-repeat must be ignored.
 static bool StaleRepeat(WPARAM key)
 {
-    return AnyTurn() || t_gate.queued != 0 || !(GetAsyncKeyState((int)key) & 0x8000);
+    return AnyTurn() || t_gate.nextDir != 0 || !(GetAsyncKeyState((int)key) & 0x8000);
 }
 
 static void ResetGate()
 {
     t_gate.heldKey = 0;
     t_gate.turning = 0;
-    t_gate.queued = 0;
+    t_gate.nextDir = 0;
 }
 
 // ================================================================ Pages
@@ -4492,25 +4492,29 @@ static void StepPage(HWND hwnd, Viewer* v, int direction, bool jump = false)
     v->pending = PostMessageW(hwnd, kStep, jump, direction) != FALSE;
 }
 
-// Carries out one queued step, if there is one and nothing else is waiting.
+// Carries out the waiting step, if there is one and nothing else is in flight.
 static void DrainQueue(HWND hwnd, Viewer* v)
 {
     if (!v->session && !v->media) {
-        t_gate.queued = 0;
+        t_gate.nextDir = 0;
         return;
     }
-    if (!t_gate.queued || v->pending) return;
-    const int dir = t_gate.queued > 0 ? 1 : -1;
-    t_gate.queued -= dir;
+    if (!t_gate.nextDir || v->pending || AnyTurn()) return;
+    const int dir = t_gate.nextDir;
+    t_gate.nextDir = 0;
     StepPage(hwnd, v, dir);
 }
 
-// Adds fresh taps or wheel notches. A reversal discards the other direction.
-static void QueueSteps(HWND hwnd, Viewer* v, int steps)
+// Steps now, or remembers only the latest direction while a step is in flight.
+static void QueueSteps(HWND hwnd, Viewer* v, int dir)
 {
-    if (t_gate.queued && (steps > 0) != (t_gate.queued > 0)) t_gate.queued = 0;
-    t_gate.queued = std::clamp(t_gate.queued + steps, -32, 32);
-    if (!v->pending && !AnyTurn()) DrainQueue(hwnd, v);
+    dir = dir < 0 ? -1 : 1;
+    if (!v->pending && !AnyTurn()) {
+        t_gate.nextDir = 0;
+        StepPage(hwnd, v, dir);
+    } else {
+        t_gate.nextDir = dir;
+    }
 }
 
 // ================================================================ Input
@@ -4556,7 +4560,7 @@ static bool ScrollPanel(HWND hwnd, Viewer* v, WPARAM wp)
 }
 
 // Returns false only when nothing is open, so Opus can handle the wheel.
-// Notches are queued and carried out one page at a time, so every page is displayed.
+// Notches that arrive while a step is in flight collapse into one following step.
 static bool HandleWheel(HWND hwnd, Viewer* v, WPARAM wp)
 {
     if (v->session || v->media) ShowPanel(hwnd, v);
@@ -4672,10 +4676,11 @@ static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
         if (Viewer* v = ViewerData(viewer)) {
             if (m->wParam != VK_SPACE && HandleKey(viewer, v, m->wParam, m->lParam))
                 m->message = WM_NULL; // consumed
-        } else if (IsStepKey(m->wParam) && (m->lParam & (1L << 30)) &&
-                   StaleRepeat(m->wParam)) {
+        } else if (IsStepKey(m->wParam) &&
+                   (AnyTurn() ||
+                    ((m->lParam & (1L << 30)) && StaleRepeat(m->wParam)))) {
             // heldKey is not required here: the file list keeps its own key repeat.
-            m->message = WM_NULL; // stale repeat aimed at the Opus file list
+            m->message = WM_NULL; // duplicate tap or stale repeat during a transition
         }
     }
     return CallNextHookEx(nullptr, code, wp, lp);
@@ -5076,7 +5081,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         } else if (wp == kTurnTimer) {
             KillTimer(hwnd, kTurnTimer);
             if (t_gate.turning) { // nothing was loaded
-                if (t_gate.queued * t_gate.turning > 0) t_gate.queued = 0;
+                if (t_gate.nextDir * t_gate.turning > 0) t_gate.nextDir = 0;
                 t_gate.turning = 0;
                 DrainQueue(hwnd, v);
             }
