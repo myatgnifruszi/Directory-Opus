@@ -4216,7 +4216,7 @@ struct InputGate {
     WPARAM heldKey = 0; // the step key held down, 0 for none
     DWORD turnStart = 0; // when the next file was requested from Opus
     int turning = 0; // direction of that request: -1, +1, or 0 for none
-    int nextDir = 0; // latest step still to be carried out: -1, +1, or 0 for none
+    bool flushing = false; // FlushStepKeys is removing messages
 };
 static thread_local InputGate t_gate;
 
@@ -4241,14 +4241,36 @@ static bool AnyTurn() { return Turning(-1) || Turning(1); }
 // True if an auto-repeat must be ignored.
 static bool StaleRepeat(WPARAM key)
 {
-    return AnyTurn() || t_gate.nextDir != 0 || !(GetAsyncKeyState((int)key) & 0x8000);
+    return AnyTurn() || !(GetAsyncKeyState((int)key) & 0x8000);
 }
 
 static void ResetGate()
 {
     t_gate.heldKey = 0;
     t_gate.turning = 0;
-    t_gate.nextDir = 0;
+}
+
+static bool IsKeyPress(UINT message)
+{
+    return message == WM_KEYDOWN || message == WM_KEYUP ||
+           message == WM_SYSKEYDOWN || message == WM_SYSKEYUP;
+}
+
+// Discards step keys that piled up while the thread was busy decoding.
+static void FlushStepKeys()
+{
+    if (t_gate.flushing) return;
+    t_gate.flushing = true;
+    MSG msg;
+    // Stops at any other keyboard message, which keeps its place in the queue.
+    while (PeekMessageW(&msg, nullptr, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE) &&
+           IsKeyPress(msg.message) && IsStepKey(msg.wParam)) {
+        const bool up = msg.message == WM_KEYUP || msg.message == WM_SYSKEYUP;
+        if (up && msg.wParam == t_gate.heldKey) t_gate.heldKey = 0;
+        MSG removed;
+        if (!PeekMessageW(&removed, nullptr, msg.message, msg.message, PM_REMOVE)) break;
+    }
+    t_gate.flushing = false;
 }
 
 // ================================================================ Pages
@@ -4492,29 +4514,10 @@ static void StepPage(HWND hwnd, Viewer* v, int direction, bool jump = false)
     v->pending = PostMessageW(hwnd, kStep, jump, direction) != FALSE;
 }
 
-// Carries out the waiting step, if there is one and nothing else is in flight.
-static void DrainQueue(HWND hwnd, Viewer* v)
-{
-    if (!v->session && !v->media) {
-        t_gate.nextDir = 0;
-        return;
-    }
-    if (!t_gate.nextDir || v->pending || AnyTurn()) return;
-    const int dir = t_gate.nextDir;
-    t_gate.nextDir = 0;
-    StepPage(hwnd, v, dir);
-}
-
-// Steps now, or remembers only the latest direction while a step is in flight.
+// Steps now. Extra taps are ignored while a step is in flight.
 static void QueueSteps(HWND hwnd, Viewer* v, int dir)
 {
-    dir = dir < 0 ? -1 : 1;
-    if (!v->pending && !AnyTurn()) {
-        t_gate.nextDir = 0;
-        StepPage(hwnd, v, dir);
-    } else {
-        t_gate.nextDir = dir;
-    }
+    if (!v->pending && !AnyTurn()) StepPage(hwnd, v, dir < 0 ? -1 : 1);
 }
 
 // ================================================================ Input
@@ -4668,7 +4671,10 @@ static HWND ViewerFor(HWND target)
 static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
 {
     MSG* m = reinterpret_cast<MSG*>(lp);
-    if (code == HC_ACTION && wp == PM_REMOVE &&
+    if (code == HC_ACTION && wp == PM_REMOVE && t_gate.flushing &&
+        IsKeyPress(m->message) && IsStepKey(m->wParam)) {
+        m->message = WM_NULL; // being discarded by FlushStepKeys
+    } else if (code == HC_ACTION && wp == PM_REMOVE &&
         (m->message == WM_KEYUP || m->message == WM_SYSKEYUP)) {
         if (IsStepKey(m->wParam) && m->wParam == t_gate.heldKey) t_gate.heldKey = 0;
     } else if (code == HC_ACTION && wp == PM_REMOVE && m->message == WM_KEYDOWN) {
@@ -4730,17 +4736,16 @@ static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
     // True if this file was reached by going past the previous or next end.
     const bool turned = Turning(-1) || Turning(1);
 
-    // On every way out: the requested file has arrived, so carry on with the queue.
+    // On every way out: the requested file has arrived, so drop the keys typed meanwhile.
     struct Finished {
         HWND hwnd;
-        Viewer* v;
         ~Finished()
         {
             t_gate.turning = 0;
             KillTimer(hwnd, kTurnTimer);
-            DrainQueue(hwnd, v);
+            FlushStepKeys();
         }
-    } finished{ hwnd, v };
+    } finished{ hwnd };
 
     Unload(hwnd, v);
     Reap(v);
@@ -4902,7 +4907,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         try { ShowPage(hwnd, v, page, sub); } catch (...) { ShowFailure(hwnd, v); }
         Redraw(hwnd); // the inner page count may be new
         ShowCounter(hwnd, v); // the idle time starts once the page is on screen
-        DrainQueue(hwnd, v);
+        FlushStepKeys(); // last: v is not used after this
         return 0;
     }
 
@@ -5080,11 +5085,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             NextFrame(hwnd, v);
         } else if (wp == kTurnTimer) {
             KillTimer(hwnd, kTurnTimer);
-            if (t_gate.turning) { // nothing was loaded
-                if (t_gate.nextDir * t_gate.turning > 0) t_gate.nextDir = 0;
-                t_gate.turning = 0;
-                DrainQueue(hwnd, v);
-            }
+            t_gate.turning = 0; // nothing was loaded
         }
         return 0;
 
