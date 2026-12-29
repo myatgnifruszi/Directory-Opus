@@ -298,6 +298,69 @@ static bool IsMedia(const wchar_t* path)
     return StrStrIW(known.c_str(), wanted.c_str()) != nullptr;
 }
 
+// ================================================================ Skia (sk4d.dll): PNG, GIF, WebP
+
+// These must match sk_imageinfo_t, sk_samplingoptions_t, sk_rect_t and sk_isize_t.
+struct SkiaInfo {
+    int32_t width, height, colorType, alphaType;
+    void* colorSpace;
+};
+struct SkiaSampling {
+    int32_t maxAnisotropic;
+    bool useCubic;
+    float cubicB, cubicC;
+    int32_t filter, mipmap;
+};
+struct SkiaRect {
+    float left, top, right, bottom;
+};
+struct SkiaSize {
+    int32_t width, height;
+};
+static const int kSkiaBgra = 6, kSkiaOpaque = 1, kSkiaUnpremul = 3;
+
+typedef std::unique_ptr<void, void (__cdecl*)(void*)> SkiaPtr;
+
+struct Skia {
+    void* (__cdecl* codecOpen)(const void*, size_t);
+    void (__cdecl* codecClose)(void*);
+    void (__cdecl* codecSize)(const void*, SkiaSize*);
+    bool (__cdecl* codecPixels)(void*, void*, size_t, int, int, void*);
+    void* (__cdecl* pixmapCreate)(const SkiaInfo*, const void*, size_t);
+    void (__cdecl* pixmapDestroy)(void*);
+    void* (__cdecl* imageWrap)(void*, void*, void*);
+    void* (__cdecl* surfaceWrap)(void*, void*, void*, const void*);
+    void* (__cdecl* surfaceCanvas)(void*);
+    void (__cdecl* drawImage)(void*, void*, const SkiaRect*, const SkiaRect*,
+                              const SkiaSampling*, void*, int);
+    void (__cdecl* unref)(void*);
+    bool ok = false;
+
+    Skia()
+    {
+        HMODULE dll = LoadAnyLocal({ L"sk4d.dll" }, "sk4d_codec_make_without_copy");
+        Bind(dll, codecOpen, "sk4d_codec_make_without_copy");
+        Bind(dll, codecClose, "sk4d_codec_destroy");
+        Bind(dll, codecSize, "sk4d_codec_get_dimensions");
+        Bind(dll, codecPixels, "sk4d_codec_get_pixels");
+        Bind(dll, pixmapCreate, "sk4d_pixmap_create");
+        Bind(dll, pixmapDestroy, "sk4d_pixmap_destroy");
+        Bind(dll, imageWrap, "sk4d_image_make_from_raster");
+        Bind(dll, surfaceWrap, "sk4d_surface_make_raster_direct");
+        Bind(dll, surfaceCanvas, "sk4d_surface_get_canvas");
+        Bind(dll, drawImage, "sk4d_canvas_draw_image_rect");
+        Bind(dll, unref, "sk4d_refcnt_unref");
+        ok = codecOpen && codecClose && codecSize && codecPixels && pixmapCreate &&
+             pixmapDestroy && imageWrap && surfaceWrap && surfaceCanvas && drawImage && unref;
+    }
+};
+
+static const Skia& GetSkia()
+{
+    static Skia skia;
+    return skia;
+}
+
 // ================================================================ Image libraries
 
 struct JxlFormat {
@@ -312,17 +375,6 @@ struct JxlInfo {
 };
 typedef int (*JxlRunner)(void*, void*, void*, void*, uint32_t, uint32_t);
 
-// Must match wuffs_anim_frame_info in wuffs.dll.
-struct WuffsFrame {
-    uint32_t index, duration_ms, left, top, right, bottom;
-};
-
-typedef int (__stdcall* WuffsInfoFn)(const uint8_t*, size_t, uint32_t*, uint32_t*,
-                                     int*, uint32_t*, uint32_t*);
-typedef uint8_t* (__stdcall* WuffsDecodeFn)(const uint8_t*, size_t,
-                                            uint32_t*, uint32_t*, size_t*);
-typedef void* (__stdcall* WuffsOpenFn)(const uint8_t*, size_t);
-
 struct Codecs {
     void* (*tjInit)();
     int (*tjHeader)(void*, const unsigned char*, unsigned long, int*, int*, int*, int*);
@@ -330,15 +382,6 @@ struct Codecs {
                     int, int, int, int, int);
     int (*tjErrorCode)(void*);
     int (*tjDestroy)(void*);
-    // wuffs.dll: PNG, GIF and WebP
-    int (__stdcall* pngInfo)(const uint8_t*, size_t, uint32_t*, uint32_t*);
-    WuffsDecodeFn pngDecode, gifDecode, webpDecode;
-    WuffsInfoFn gifInfo, webpInfo;
-    void (__stdcall* wuffsFree)(void*);
-    WuffsOpenFn gifOpen, webpOpen;
-    int (__stdcall* animNext)(void*, uint8_t*, size_t, size_t, WuffsFrame*);
-    int (__stdcall* animRewind)(void*);
-    void (__stdcall* animClose)(void*);
     // JPEG XL
     void* (*jxlCreate)(const void*);
     void (*jxlDestroy)(void*);
@@ -364,20 +407,6 @@ struct Codecs {
         Bind(jpeg, tjDecode, "tjDecompress2");
         Bind(jpeg, tjErrorCode, "tjGetErrorCode");
         Bind(jpeg, tjDestroy, "tjDestroy");
-
-        HMODULE wuffs = LoadAnyLocal({ L"wuffs.dll" }, "wuffs_decode_png");
-        Bind(wuffs, pngInfo, "wuffs_get_png_info");
-        Bind(wuffs, pngDecode, "wuffs_decode_png");
-        Bind(wuffs, gifInfo, "wuffs_get_gif_info");
-        Bind(wuffs, gifDecode, "wuffs_decode_gif");
-        Bind(wuffs, webpInfo, "wuffs_get_webp_info");
-        Bind(wuffs, webpDecode, "wuffs_decode_webp");
-        Bind(wuffs, wuffsFree, "wuffs_free_buffer");
-        Bind(wuffs, gifOpen, "wuffs_gif_anim_open");
-        Bind(wuffs, webpOpen, "wuffs_webp_anim_open");
-        Bind(wuffs, animNext, "wuffs_anim_next_frame");
-        Bind(wuffs, animRewind, "wuffs_anim_rewind");
-        Bind(wuffs, animClose, "wuffs_anim_close");
 
         HMODULE jxl = LoadAnyLocal({ L"jxl.dll", L"libjxl.dll" }, "JxlDecoderCreate");
         Bind(jxl, jxlCreate, "JxlDecoderCreate");
@@ -802,53 +831,249 @@ struct PdfDocument {
     }
 };
 
+// ================================================================ GIF and WebP frames
+
+static uint32_t Le16(const BYTE* p) { return p[0] | (p[1] << 8); }
+static uint32_t Le24(const BYTE* p) { return Le16(p) | (p[2] << 16); }
+static uint32_t Le32(const BYTE* p) { return Le24(p) | ((uint32_t)p[3] << 24); }
+static uint32_t Be32(const BYTE* p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | (p[2] << 8) | p[3];
+}
+
+// Decodes the first (or only) image with Skia to BGRA with straight alpha.
+// The size is checked before any pixels are decoded.
+static bool DecodeStill(const BYTE* data, size_t size, Image& img)
+{
+    const Skia& sk = GetSkia();
+    if (!sk.ok) return false;
+    const SkiaPtr codec(sk.codecOpen(data, size), sk.codecClose);
+    if (!codec) return false;
+    SkiaSize dim = {};
+    sk.codecSize(codec.get(), &dim);
+    return img.Allocate(dim.width, dim.height) &&
+           sk.codecPixels(codec.get(), img.pixels.data(), (size_t)img.width * 4,
+                          kSkiaBgra, kSkiaUnpremul, nullptr);
+}
+
+enum Dispose { kKeep, kClear, kRestore }; // what happens to a frame before the next one
+
+struct AnimFrame {
+    size_t start = 0, length = 0; // GIF: the image block; WebP: the chunks inside ANMF
+    size_t control = 0; // GIF graphic control extension, 0 if none
+    int x = 0, y = 0, width = 0, height = 0;
+    UINT delay = 0; // milliseconds
+    Dispose dispose = kKeep;
+    bool blend = true;
+};
+
+struct AnimInfo {
+    int width = 0, height = 0;
+    uint32_t loops = 1; // 0 = forever
+    std::vector<AnimFrame> frames; // complete frames only
+};
+
+static size_t GifPalette(BYTE packed)
+{
+    return (packed & 0x80) ? (size_t)3 << ((packed & 7) + 1) : 0;
+}
+
+static bool SkipGifBlocks(const std::vector<BYTE>& d, size_t& p)
+{
+    while (p < d.size()) {
+        const size_t length = d[p];
+        p += length + 1;
+        if (!length) return true;
+    }
+    return false;
+}
+
+static void ParseGif(const std::vector<BYTE>& d, AnimInfo& info)
+{
+    if (d.size() < 13) return;
+    info.width = (int)Le16(&d[6]);
+    info.height = (int)Le16(&d[8]);
+    size_t p = 13 + GifPalette(d[10]);
+    AnimFrame frame;
+    while (p + 2 <= d.size()) {
+        if (d[p] == 0x21) { // extension
+            if (d[p + 1] == 0xF9 && p + 8 <= d.size() && d[p + 2] == 4) {
+                const int method = (d[p + 3] >> 2) & 7;
+                frame.control = p;
+                frame.dispose = method == 2 ? kClear : method == 3 ? kRestore : kKeep;
+                frame.delay = Le16(&d[p + 4]) * 10;
+            } else if (d[p + 1] == 0xFF && p + 19 <= d.size() && d[p + 2] == 11 &&
+                       (memcmp(&d[p + 3], "NETSCAPE2.0", 11) == 0 ||
+                        memcmp(&d[p + 3], "ANIMEXTS1.0", 11) == 0) &&
+                       d[p + 14] == 3 && d[p + 15] == 1) {
+                const uint32_t repeats = Le16(&d[p + 16]);
+                info.loops = repeats ? repeats + 1 : 0;
+            }
+            p += 2;
+            if (!SkipGifBlocks(d, p)) return;
+        } else if (d[p] == 0x2C && p + 10 <= d.size()) { // image
+            frame.start = p;
+            frame.x = (int)Le16(&d[p + 1]);
+            frame.y = (int)Le16(&d[p + 3]);
+            frame.width = (int)Le16(&d[p + 5]);
+            frame.height = (int)Le16(&d[p + 7]);
+            p += 10 + GifPalette(d[p + 9]) + 1; // colors and LZW code size
+            if (!SkipGifBlocks(d, p)) return;
+            frame.length = p - frame.start;
+            info.frames.push_back(frame);
+            frame = AnimFrame();
+        } else {
+            return; // trailer or damage
+        }
+    }
+}
+
+static void ParseWebp(const std::vector<BYTE>& d, AnimInfo& info)
+{
+    for (size_t p = 12; p + 8 <= d.size();) {
+        const size_t size = Le32(&d[p + 4]);
+        if (size > d.size() - p - 8) return;
+        const BYTE* body = &d[p] + 8;
+        if (memcmp(&d[p], "VP8X", 4) == 0 && size >= 10) {
+            info.width = (int)Le24(body + 4) + 1;
+            info.height = (int)Le24(body + 7) + 1;
+        } else if (memcmp(&d[p], "ANIM", 4) == 0 && size >= 6) {
+            info.loops = Le16(body + 4);
+        } else if (memcmp(&d[p], "ANMF", 4) == 0 && size > 16) {
+            AnimFrame frame;
+            frame.x = (int)Le24(body) * 2;
+            frame.y = (int)Le24(body + 3) * 2;
+            frame.width = (int)Le24(body + 6) + 1;
+            frame.height = (int)Le24(body + 9) + 1;
+            frame.delay = Le24(body + 12);
+            frame.dispose = (body[15] & 1) ? kClear : kKeep;
+            frame.blend = !(body[15] & 2);
+            frame.start = p + 24;
+            frame.length = size - 16;
+            info.frames.push_back(frame);
+        }
+        p += 8 + size + (size & 1);
+    }
+}
+
+// Draws a straight-alpha frame onto the straight-alpha composite.
+static void Compose(Image& dst, const Image& src, int left, int top, bool blend)
+{
+    const int w = std::min(src.width, dst.width - left);
+    const int h = std::min(src.height, dst.height - top);
+    if (w <= 0 || h <= 0) return;
+    for (int y = 0; y < h; ++y) {
+        const BYTE* s = &src.pixels[(size_t)y * src.width * 4];
+        BYTE* d = &dst.pixels[((size_t)(top + y) * dst.width + left) * 4];
+        for (int x = 0; x < w; ++x, s += 4, d += 4) {
+            const unsigned a = s[3];
+            if (!blend || a == 255) {
+                memcpy(d, s, 4);
+            } else if (a) {
+                const unsigned under = Div255(d[3] * (255 - a)), total = a + under;
+                for (int k = 0; k < 3; ++k)
+                    d[k] = (BYTE)((s[k] * a + d[k] * under + total / 2) / total);
+                d[3] = (BYTE)total;
+            }
+        }
+    }
+}
+
 // ================================================================ Animation decoder
 
-// Decodes one frame at a time. wuffs.dll keeps the composited canvas.
+// Decodes one frame at a time: each is wrapped as a still image for Skia.
 struct AnimPlayer {
-    Bytes data; // borrowed by the handle until closed
-    void* handle = nullptr;
-    Image canvas; // the most recently decoded frame
-    size_t count = 0; // number of frames
+    Bytes data;
+    AnimInfo info;
+    bool webp = false;
+    Image composite, saved; // straight alpha; 'saved' is for kRestore
+    Image canvas; // the most recently decoded frame, on white
     size_t next = 0; // index of the next frame to decode
     UINT delay = 100; // duration of the decoded frame, in milliseconds
 
-    AnimPlayer() = default;
-    AnimPlayer(const AnimPlayer&) = delete;
-    AnimPlayer& operator=(const AnimPlayer&) = delete;
-    ~AnimPlayer() { if (handle) GetCodecs().animClose(handle); }
-
-    // Prepares the decoder and decodes frame 0.
-    bool Open(Bytes bytes, WuffsOpenFn open, uint32_t width, uint32_t height,
-              uint32_t frames, const volatile bool& stop)
+    // Parses the file and decodes frame 0. Fails for still images.
+    bool Open(Bytes bytes, const volatile bool& stop)
     {
-        const Codecs& c = GetCodecs();
-        if (!open || !c.animNext || !c.animRewind || !c.animClose) return false;
         data = std::move(bytes);
-        if (!canvas.Allocate(width, height)) return false;
-        handle = open(data->data(), data->size());
-        count = frames;
-        return handle && Step(stop);
+        webp = (*data)[0] == 'R';
+        if (webp) ParseWebp(*data, info);
+        else ParseGif(*data, info);
+        if (info.frames.size() < 2 || !canvas.Allocate(info.width, info.height))
+            return false;
+        composite = canvas; // zero filled, so transparent
+        return Step(stop);
     }
 
-    bool Rewind()
+    void Rewind()
     {
-        if (!GetCodecs().animRewind(handle)) return false;
+        std::fill(composite.pixels.begin(), composite.pixels.end(), (BYTE)0);
         next = 0;
-        return true;
+    }
+
+    // A complete single-image file holding just this frame.
+    std::vector<BYTE> FrameFile(const AnimFrame& f) const
+    {
+        const BYTE* d = data->data();
+        std::vector<BYTE> out;
+        auto add = [&out](const void* source, size_t count) {
+            const BYTE* p = static_cast<const BYTE*>(source);
+            out.insert(out.end(), p, p + count);
+        };
+        auto number = [&out](uint32_t value, int bytes) {
+            for (int i = 0; i < bytes; ++i) out.push_back((BYTE)(value >> (8 * i)));
+        };
+        if (webp) {
+            add("RIFF", 4);
+            number((uint32_t)f.length + 22, 4);
+            add("WEBPVP8X", 8);
+            number(10, 4);
+            number(0x10 /* alpha */, 4);
+            number(f.width - 1, 3);
+            number(f.height - 1, 3);
+            add(d + f.start, f.length);
+        } else {
+            add(d, 6);
+            number(f.width, 2);
+            number(f.height, 2);
+            add(d + 10, 3 + GifPalette(d[10]));
+            if (f.control) add(d + f.control, 8);
+            number(0x2C, 1);
+            number(0, 4); // at the top left corner
+            add(d + f.start + 5, f.length - 5);
+            number(0x3B, 1);
+        }
+        return out;
+    }
+
+    void ClearArea(const AnimFrame& f)
+    {
+        const int w = std::min(f.width, composite.width - f.x);
+        const int bottom = std::min(f.y + f.height, composite.height);
+        if (w <= 0) return;
+        for (int y = f.y; y < bottom; ++y)
+            memset(&composite.pixels[((size_t)y * composite.width + f.x) * 4], 0,
+                   (size_t)w * 4);
     }
 
     // Decodes frame 'next' into the canvas.
     bool Step(const volatile bool& stop)
     {
-        if (stop || !handle || next >= count) return false;
-        WuffsFrame info = {};
-        if (GetCodecs().animNext(handle, canvas.pixels.data(), canvas.pixels.size(),
-                                 (size_t)canvas.width * 4, &info) != 1)
-            return false;
+        if (stop || next >= info.frames.size()) return false;
+        if (next) {
+            const AnimFrame& previous = info.frames[next - 1];
+            if (previous.dispose == kClear) ClearArea(previous);
+            else if (previous.dispose == kRestore) composite = saved;
+        }
+        const AnimFrame& f = info.frames[next];
+        if (f.dispose == kRestore) saved = composite;
+        const std::vector<BYTE> file = FrameFile(f);
+        Image image;
+        if (!DecodeStill(file.data(), file.size(), image)) return false;
+        Compose(composite, image, f.x, f.y, f.blend);
         // Like web browsers, treat very short delays as 100 ms.
-        delay = info.duration_ms > 10 ? info.duration_ms : 100u;
-        FlattenAlpha(canvas); // our copy only; the DLL keeps its own canvas
+        delay = f.delay > 10 ? f.delay : 100u;
+        canvas = composite;
+        FlattenAlpha(canvas);
         ++next;
         return !stop;
     }
@@ -864,6 +1089,7 @@ struct Picture {
     uint32_t loops = 0; // 0 = forever
     bool video = false; // a video frame, already converted at the wanted size
     bool gif = false; // bilinear filtering in the normal view (never in zoom)
+    bool skia = false; // PNG, GIF or WebP: stretched by Skia
 
     bool Animated() const { return anim != nullptr; }
 };
@@ -1482,90 +1708,20 @@ static bool DecodeJpeg(const std::vector<BYTE>& data, Image& img, SIZE screen, S
     return true;
 }
 
-// Reads the PNG dimensions from the header. No pixels are decoded.
-static bool ProbePng(const std::vector<BYTE>& data, long long& w, long long& h)
-{
-    const Codecs& c = GetCodecs();
-    uint32_t width = 0, height = 0;
-    if (!c.pngInfo || !c.pngInfo(data.data(), data.size(), &width, &height)) return false;
-    w = width;
-    h = height;
-    return true;
-}
-
-// Decodes one still image with wuffs.dll to BGRA with straight alpha.
-// The caller checks the size first, so the DLL never allocates an oversized image.
-static bool DecodeStill(WuffsDecodeFn decode, const std::vector<BYTE>& data, Image& img)
-{
-    const Codecs& c = GetCodecs();
-    if (!decode || !c.wuffsFree) return false;
-
-    uint32_t width = 0, height = 0;
-    size_t stride = 0;
-    std::unique_ptr<uint8_t, void (__stdcall*)(void*)> out(
-        decode(data.data(), data.size(), &width, &height, &stride), c.wuffsFree);
-    const size_t row = (size_t)width * 4;
-    if (!out || !SizeAllowed(width, height) || stride < row) return false;
-
-    if (stride == row) { // the usual case: one copy of the whole image
-        img.pixels.assign(out.get(), out.get() + row * height);
-        img.width = (int)width;
-        img.height = (int)height;
-    } else {
-        if (!img.Allocate(width, height)) return false;
-        for (uint32_t y = 0; y < height; ++y)
-            memcpy(&img.pixels[y * row], out.get() + y * stride, row);
-    }
-    return true;
-}
-
-static bool DecodePng(const std::vector<BYTE>& data, Image& img)
-{
-    long long w = 0, h = 0;
-    return ProbePng(data, w, h) && SizeAllowed(w, h) &&
-           DecodeStill(GetCodecs().pngDecode, data, img);
-}
-
-static uint32_t Le16(const BYTE* p) { return p[0] | (p[1] << 8); }
-static uint32_t Le24(const BYTE* p) { return Le16(p) | (p[2] << 16); }
-static uint32_t Le32(const BYTE* p) { return Le24(p) | ((uint32_t)p[3] << 24); }
-static uint32_t Be32(const BYTE* p)
-{
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | (p[2] << 8) | p[3];
-}
-
 // GIF and WebP, still or animated.
 static bool DecodeGifOrWebp(const Bytes& data, Picture& pic, bool webp,
                             const volatile bool& stop)
 {
-    const Codecs& c = GetCodecs();
-    const WuffsInfoFn info = webp ? c.webpInfo : c.gifInfo;
-    if (!info) return false;
     pic.gif = !webp;
-
-    uint32_t w = 0, h = 0, loops = 1, frames = 1;
-    int animated = 0;
-    if (!info(data->data(), data->size(), &w, &h, &animated, &loops, &frames)) {
-        if (webp) return false;
-        // A truncated GIF fails the full scan, but its first frame may be intact.
-        w = Le16(data->data() + 6);
-        h = Le16(data->data() + 8);
-        frames = 1;
-    }
-    if (!SizeAllowed(w, h)) return false;
-
-    if (frames > 1) {
-        auto player = std::make_shared<AnimPlayer>();
-        if (player->Open(data, webp ? c.webpOpen : c.gifOpen, w, h, frames, stop)) {
-            pic.loops = loops;
-            pic.full = player->canvas;
-            pic.anim = player;
-            return !stop;
-        }
+    auto player = std::make_shared<AnimPlayer>();
+    if (player->Open(data, stop)) {
+        pic.loops = player->info.loops;
+        pic.full = player->canvas;
+        pic.anim = player;
+        return !stop;
     }
     // Still image, or an animation that could only show its first frame.
-    if (stop || !DecodeStill(webp ? c.webpDecode : c.gifDecode, *data, pic.full))
-        return false;
+    if (stop || !DecodeStill(data->data(), data->size(), pic.full)) return false;
     FlattenAlpha(pic.full);
     return true;
 }
@@ -1635,10 +1791,15 @@ static bool Decode(const Bytes& bytes, Picture& pic, SIZE screen, const volatile
     bool ok = false;
     const bool webp = memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0;
     if (webp || memcmp(d, "GIF8", 4) == 0) {
+        pic.skia = true;
         ok = DecodeGifOrWebp(bytes, pic, webp, stop); // flattens each frame itself
     } else {
-        if (memcmp(d, "\x89PNG", 4) == 0) ok = DecodePng(data, pic.full);
-        else if (IsJxlData(d)) ok = DecodeJxl(data, pic.full);
+        if (memcmp(d, "\x89PNG", 4) == 0) {
+            pic.skia = true;
+            ok = DecodeStill(d, data.size(), pic.full);
+        } else if (IsJxlData(d)) {
+            ok = DecodeJxl(data, pic.full);
+        }
         if (ok) FlattenAlpha(pic.full);
     }
     if (ok) pic.source = { pic.full.width, pic.full.height };
@@ -1952,7 +2113,6 @@ static bool ProbeJxl(const std::vector<BYTE>& data, long long& w, long long& h)
 }
 
 // Reads the image size from encoded data, which may be only the start of a file.
-// GIF and WebP headers are read here because the wuffs info calls need whole files.
 static bool ProbeData(const std::vector<BYTE>& data, SIZE& size)
 {
     if (data.size() < 12) return false;
@@ -1964,8 +2124,9 @@ static bool ProbeData(const std::vector<BYTE>& data, SIZE& size)
             w = width;
             h = height;
         }
-    } else if (memcmp(d, "\x89PNG", 4) == 0) {
-        ProbePng(data, w, h);
+    } else if (data.size() >= 24 && memcmp(d, "\x89PNG", 4) == 0) {
+        w = Be32(d + 16);
+        h = Be32(d + 20);
     } else if (memcmp(d, "GIF8", 4) == 0) {
         w = Le16(d + 6);
         h = Le16(d + 8);
@@ -3576,47 +3737,46 @@ static BITMAPINFO DibInfo(int width, int height)
     return bi;
 }
 
-// Bilinear stretch in 8-bit fixed point. Only the part inside the clip box is computed.
-static void DrawBilinear(HDC dc, const Image& img, const RECT& dst)
+// Stretches an opaque image with Skia. Only the part inside the clip box is computed.
+static bool DrawSkia(HDC dc, const Image& img, const RECT& dst, bool linear)
 {
+    const Skia& sk = GetSkia();
     RECT clip = {}, part = {};
-    if (GetClipBox(dc, &clip) == ERROR || !IntersectRect(&part, &clip, &dst)) return;
-    struct Tap { int a, b, t; }; // two source pixels and the weight of the second
-    auto tap = [](int at, int span, int size) {
-        // Pixel centres line up; the edges are clamped.
-        const long long p = std::clamp((2LL * at + 1) * size * 128 / span - 128,
-                                       0LL, (size - 1) * 256LL);
-        const int a = (int)(p >> 8);
-        return Tap{ a, std::min(a + 1, size - 1), (int)(p & 255) };
-    };
+    Image out;
+    if (!sk.ok || GetClipBox(dc, &clip) == ERROR || !IntersectRect(&part, &clip, &dst) ||
+        !out.Allocate(Width(part), Height(part)))
+        return false;
 
-    const int w = Width(part), h = Height(part);
-    std::vector<Tap> columns((size_t)w);
-    for (int x = 0; x < w; ++x)
-        columns[x] = tap(part.left - dst.left + x, Width(dst), img.width);
-    std::vector<BYTE> out((size_t)w * h * 4);
-    BYTE* o = out.data();
-    const size_t stride = (size_t)img.width * 4;
-    for (int y = 0; y < h; ++y) {
-        const Tap row = tap(part.top - dst.top + y, Height(dst), img.height);
-        const BYTE* upper = &img.pixels[row.a * stride];
-        const BYTE* lower = &img.pixels[row.b * stride];
-        for (const Tap& c : columns) {
-            for (int k = 0; k < 4; ++k, ++o) {
-                const int top = upper[c.a * 4 + k] * (256 - c.t) + upper[c.b * 4 + k] * c.t;
-                const int low = lower[c.a * 4 + k] * (256 - c.t) + lower[c.b * 4 + k] * c.t;
-                *o = (BYTE)((top * (256 - row.t) + low * row.t + 32768) >> 16);
-            }
-        }
-    }
-    const BITMAPINFO bi = DibInfo(w, h);
-    SetDIBitsToDevice(dc, part.left, part.top, w, h, 0, 0, 0, h,
-                      out.data(), &bi, DIB_RGB_COLORS);
+    const SkiaInfo from = { img.width, img.height, kSkiaBgra, kSkiaOpaque, nullptr };
+    const SkiaInfo to = { out.width, out.height, kSkiaBgra, kSkiaOpaque, nullptr };
+    // The pixel maps are declared first, so they outlive the image and surface.
+    const SkiaPtr input(sk.pixmapCreate(&from, img.pixels.data(), (size_t)img.width * 4),
+                        sk.pixmapDestroy);
+    const SkiaPtr output(sk.pixmapCreate(&to, out.pixels.data(), (size_t)out.width * 4),
+                         sk.pixmapDestroy);
+    if (!input || !output) return false;
+    const SkiaPtr image(sk.imageWrap(input.get(), nullptr, nullptr), sk.unref);
+    const SkiaPtr surface(sk.surfaceWrap(output.get(), nullptr, nullptr, nullptr), sk.unref);
+    if (!image || !surface) return false;
+
+    const SkiaRect all = { 0, 0, (float)img.width, (float)img.height };
+    const SkiaRect place = { (float)(dst.left - part.left), (float)(dst.top - part.top),
+                             (float)(dst.right - part.left),
+                             (float)(dst.bottom - part.top) };
+    const SkiaSampling sampling = { 0, false, 0, 0, linear ? 1 : 0, 0 };
+    sk.drawImage(sk.surfaceCanvas(surface.get()), image.get(), &all, &place, &sampling,
+                 nullptr, 1 /* fast source constraint */);
+
+    const BITMAPINFO bi = DibInfo(out.width, out.height);
+    SetDIBitsToDevice(dc, part.left, part.top, out.width, out.height, 0, 0, 0, out.height,
+                      out.pixels.data(), &bi, DIB_RGB_COLORS);
+    return true;
 }
 
 // An image of the right size is copied 1:1, which is much faster than stretching.
 // 'fast' trades scaling quality for speed during animation playback and zoom.
-static void Draw(HDC dc, const Image& img, const RECT& dst, bool fast, bool bilinear)
+static void Draw(HDC dc, const Image& img, const RECT& dst, bool fast, bool bilinear,
+                 bool skia)
 {
     BITMAPINFO bi = DibInfo(img.width, img.height);
     const int w = Width(dst), h = Height(dst);
@@ -3625,10 +3785,7 @@ static void Draw(HDC dc, const Image& img, const RECT& dst, bool fast, bool bili
                           img.pixels.data(), &bi, DIB_RGB_COLORS);
         return;
     }
-    if (bilinear) {
-        DrawBilinear(dc, img, dst);
-        return;
-    }
+    if (skia && DrawSkia(dc, img, dst, bilinear || !fast)) return;
     SetStretchBltMode(dc, fast ? COLORONCOLOR : HALFTONE);
     SetBrushOrgEx(dc, 0, 0, nullptr);
     StretchDIBits(dc, dst.left, dst.top, w, h, 0, 0, img.width, img.height,
@@ -4048,7 +4205,7 @@ static void Paint(HWND hwnd, Viewer* v)
             const Picture& pic = *v->shown;
             // The pre-scaled copy holds frame 0 only, so animations never have one.
             const Image& img = !pic.fit.pixels.empty() ? pic.fit : Current(v);
-            Draw(dc, img, v->view, pic.Animated() || pic.video, pic.gif);
+            Draw(dc, img, v->view, pic.Animated() || pic.video, pic.gif, pic.skia);
         } else { // the strip that keeps a message readable
             FillRect(dc, &area, (HBRUSH)GetStockObject(BLACK_BRUSH));
         }
@@ -4075,7 +4232,7 @@ static SIZE ZoomSize(const Image& img, const RECT& screen)
 }
 
 // Raw for every format: the pixels already in memory are copied 1:1, or stretched
-// by nearest pixel. No filtering, decoding, rendering or conversion happens here.
+// by nearest pixel. No filtering, decoding or conversion happens here.
 static void PaintZoom(HWND zoom, Viewer* v)
 {
     PAINTSTRUCT ps;
@@ -4085,7 +4242,8 @@ static void PaintZoom(HWND zoom, Viewer* v)
     if (v && v->shown && !IsRectEmpty(&screen)) {
         const Image& img = Current(v);
         const SIZE s = ZoomSize(img, screen);
-        Draw(dc, img, { v->panX, v->panY, v->panX + s.cx, v->panY + s.cy }, true, false);
+        Draw(dc, img, { v->panX, v->panY, v->panX + s.cx, v->panY + s.cy }, true, false,
+             v->shown->skia);
     }
     EndPaint(zoom, &ps);
 }
@@ -4212,7 +4370,10 @@ static void StartAnimation(HWND hwnd, Viewer* v)
 
     // A cached animation may have been played before, so rewind its decoder.
     AnimPlayer* anim = v->shown->anim.get();
-    if (anim->next != 1 && (!anim->Rewind() || !anim->Step(v->session->stop))) return;
+    if (anim->next != 1) {
+        anim->Rewind();
+        if (!anim->Step(v->session->stop)) return;
+    }
     v->due = GetTickCount64();
     ScheduleFrame(hwnd, v, anim->delay);
 }
@@ -4224,10 +4385,10 @@ static void NextFrame(HWND hwnd, Viewer* v)
 
     const Picture& pic = *v->shown;
     size_t next = v->frame + 1;
-    if (next >= pic.anim->count) {
+    if (next >= pic.anim->info.frames.size()) {
         if (pic.loops && ++v->played >= pic.loops) return; // stay on the last frame
         next = 0;
-        if (!pic.anim->Rewind()) return;
+        pic.anim->Rewind();
     }
     if (!pic.anim->Step(v->session->stop)) return;
 
