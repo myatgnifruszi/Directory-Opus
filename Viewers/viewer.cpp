@@ -291,11 +291,16 @@ static bool IsMedia(const wchar_t* path)
 
 // ================================================================ Skia (sk4d.dll): decoding only
 
-// Must match sk_isize_t.
+// Must match sk_isize_t and sk_imageinfo_t in Skia4Delphi.
 struct SkiaSize {
     int32_t width, height;
 };
-static const int kSkiaBgra = 6, kSkiaUnpremul = 3;
+struct SkiaImageInfo {
+    int32_t width, height;
+    int32_t colorType, alphaType;
+    void* colorSpace;
+};
+static const int32_t kSkiaBgra = 6, kSkiaUnpremul = 3;
 
 typedef std::unique_ptr<void, void (__cdecl*)(void*)> SkiaPtr;
 
@@ -303,7 +308,7 @@ struct Skia {
     void* (__cdecl* codecOpen)(const void*, size_t);
     void (__cdecl* codecClose)(void*);
     void (__cdecl* codecSize)(const void*, SkiaSize*);
-    bool (__cdecl* codecPixels)(void*, void*, size_t, int, int, void*);
+    bool (__cdecl* codecPixels)(void*, void*, size_t, const SkiaImageInfo*);
     bool ok = false;
 
     Skia()
@@ -680,9 +685,9 @@ static bool DecodeStill(const BYTE* data, size_t size, Image& img)
     if (!codec) return false;
     SkiaSize dim = {};
     sk.codecSize(codec.get(), &dim);
-    return img.Allocate(dim.width, dim.height) &&
-           sk.codecPixels(codec.get(), img.pixels.data(), (size_t)img.width * 4,
-                          kSkiaBgra, kSkiaUnpremul, nullptr);
+    if (!img.Allocate(dim.width, dim.height)) return false;
+    const SkiaImageInfo info = { dim.width, dim.height, kSkiaBgra, kSkiaUnpremul, nullptr };
+    return sk.codecPixels(codec.get(), img.pixels.data(), (size_t)img.width * 4, &info);
 }
 
 enum Dispose { kKeep, kClear, kRestore }; // what happens to a frame before the next one
@@ -2220,10 +2225,13 @@ static bool DecodeJxl(const std::vector<BYTE>& data, Image& img)
     if (!FeedJxl(dec.get(), data, 0x40 | 0x400 | 0x1000)) return false;
 
     const JxlFormat format = { 4, 2 /* uint8 */, 0, 0 };
-    bool haveBuffer = false;
+    bool haveInfo = false, haveBuffer = false;
     for (;;) {
         const int status = c.jxlProcess(dec.get());
-        if (status == 0x1000) break; // JXL_DEC_FULL_IMAGE
+        if (status == 0x1000) { // JXL_DEC_FULL_IMAGE
+            if (!haveBuffer) return false;
+            break;
+        }
         if (status == 0) { // JXL_DEC_SUCCESS: valid only if pixels were requested
             if (!haveBuffer) return false;
             break;
@@ -2233,7 +2241,9 @@ static bool DecodeJxl(const std::vector<BYTE>& data, Image& img)
             JxlInfo info = {};
             if (c.jxlGetInfo(dec.get(), &info) != 0 || !img.Allocate(info.xsize, info.ysize))
                 return false;
+            haveInfo = true;
         } else if (status == 5) { // needs output buffer
+            if (!haveInfo) return false;
             size_t size = 0;
             if (c.jxlOutSize(dec.get(), &format, &size) != 0 || size != img.pixels.size() ||
                 c.jxlSetOut(dec.get(), &format, img.pixels.data(), size) != 0)
@@ -5063,13 +5073,14 @@ static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
     // keys typed meanwhile. Otherwise Render() does that when it draws the file.
     struct Finished {
         HWND hwnd;
-        Viewer* v;
         ~Finished()
         {
-            if (v->presented) ReleaseTurn(hwnd);
-            else ArmWatchdog(hwnd, v); // media: the limit counts from here
+            Viewer* cur = ViewerData(hwnd);
+            if (!cur) return;
+            if (cur->presented) ReleaseTurn(hwnd);
+            else ArmWatchdog(hwnd, cur); // media: the limit counts from here
         }
-    } finished{ hwnd, v };
+    } finished{ hwnd };
 
     Unload(hwnd, v);
     LockGate(hwnd, v);
