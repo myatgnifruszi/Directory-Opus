@@ -52,7 +52,7 @@ extern "C" {
 static const UINT kCounterMs = 100; // page index, layers panel and media bar idle time
 static const UINT kToastMs = 100; // centered status text
 static const int kButtonGap = 1; // pixels between media bar buttons
-static const int kVolumeStep = 1; // percent per press of -, =, Ctrl+Up or Ctrl+Down
+static const int kVolumeStep = 1; // percent per press of - or =
 static const int kSnapDivisor = 100; // gaps up to 1/100 of the screen are closed
 static const double kSeekStep = 5.0; // seconds
 static const size_t kMaxPacketBytes = 128u * 1024 * 1024; // demuxed data waiting to decode
@@ -4882,8 +4882,8 @@ static bool HandleMediaKey(HWND hwnd, Viewer* v, WPARAM key)
     if (!v->media || GetKeyState(VK_MENU) < 0) return false;
     const bool control = GetKeyState(VK_CONTROL) < 0;
     int step = 0;
-    if (key == (control ? VK_UP : VK_OEM_PLUS)) step = kVolumeStep;
-    else if (key == (control ? VK_DOWN : VK_OEM_MINUS)) step = -kVolumeStep;
+    if (!control && key == VK_OEM_PLUS) step = kVolumeStep;
+    else if (!control && key == VK_OEM_MINUS) step = -kVolumeStep;
 
     if (step) {
         g_volume = std::clamp((int)g_volume + step, 0, 100);
