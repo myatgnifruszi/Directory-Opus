@@ -3739,6 +3739,7 @@ struct Viewer {
     bool counter = false; // the page index or media bar is up
     bool layers = false; // the layers panel is up (mouse only)
     POINT last = {};
+    HHOOK keys = nullptr; // intercepts media shortcuts before Opus
     HHOOK closing = nullptr; // sees the frame being closed or hidden
 
     // Rendering
@@ -4938,6 +4939,44 @@ static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags)
     return true;
 }
 
+// ================================================================ Media key hook
+
+static bool IsTextField(HWND hwnd)
+{
+    wchar_t cls[64] = {};
+    GetClassNameW(hwnd, cls, 64);
+    return SameName(cls, L"Edit");
+}
+
+static HWND ViewerFor(HWND target)
+{
+    if (!target) return nullptr;
+    wchar_t cls[64] = {};
+    GetClassNameW(target, cls, 64);
+    if (lstrcmpW(cls, kClass) == 0) return target;
+    if (IsTextField(target)) return nullptr;
+
+    HWND root = GetAncestor(target, GA_ROOT);
+    GetClassNameW(root, cls, 64);
+    if (!SameName(cls, L"dopus.viewpicframe")) return nullptr;
+    return FindWindowExW(root, nullptr, kClass, nullptr);
+}
+
+// Intercepts media shortcuts (P, L, M, -, =, Ctrl+Arrows) before Opus eats them.
+static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
+{
+    MSG* m = reinterpret_cast<MSG*>(lp);
+    if (code == HC_ACTION && wp == PM_REMOVE && m->message == WM_KEYDOWN &&
+        m->wParam != VK_SPACE) {
+        const HWND viewer = ViewerFor(m->hwnd);
+        if (Viewer* v = ViewerData(viewer)) {
+            if ((v->media || v->zooming) && HandleKey(viewer, v, m->wParam, m->lParam))
+                m->message = WM_NULL;
+        }
+    }
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
+
 // ================================================================ Loading
 
 // Detaches the current file and releases everything it used.
@@ -5107,6 +5146,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         v->stepDone = GetTickCount();
         GetCursorPos(&v->last);
         v->factory = CreateD2dFactory();
+        v->keys = SetWindowsHookExW(WH_GETMESSAGE, KeyHook, nullptr, GetCurrentThreadId());
         v->closing = SetWindowsHookExW(WH_CALLWNDPROC, CloseHook, nullptr,
                                        GetCurrentThreadId());
         return 0;
@@ -5359,8 +5399,9 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_DESTROY:
+        if (v->keys) UnhookWindowsHookEx(v->keys);
         if (v->closing) UnhookWindowsHookEx(v->closing);
-        v->closing = nullptr;
+        v->keys = v->closing = nullptr;
         v->fitting = true; // restoring must not fill the screen again
         RestoreFrame(v); // cloaks first, so the teardown below is never seen
         Clear(hwnd, v);
