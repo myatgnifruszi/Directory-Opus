@@ -1,145 +1,199 @@
 #NoEnv
 #SingleInstance Force
 #Persistent
-#KeyHistory 0
-ListLines, Off
-SetBatchLines, -1
 
-global LabelPct := 23, Gap := 8, BoxW := Max(240, A_ScreenWidth * 30 // 100)
-global Viewer := "ahk_class dopus.viewpicframe", ExifTool := "exiftool.exe"
-global Wanted := StrSplit("xmp:Advisory,dc:Creator,iptcExt:CreatorIdentifier,iptcCore:CreatorAddress"
+global Xmp_LabelPct := 23, Xmp_Gap := 8, Xmp_BoxW := Max(240, A_ScreenWidth * 30 // 100)
+global Xmp_Viewer := "ahk_class dopus.viewpicframe", Xmp_ExifTool := "exiftool.exe"
+global Xmp_MinVisible := 16
+global Xmp_Wanted := StrSplit("xmp:Advisory,dc:Creator,iptcExt:CreatorIdentifier,iptcCore:CreatorAddress"
     . ",iptcCore:CreatorCity,iptcCore:CreatorRegion,iptcCore:CreatorPostalCode,iptcCore:CreatorCountry"
     . ",iptcCore:CreatorWorkEmail,iptcCore:CreatorWorkTelephone,iptcCore:CreatorWorkURL,dc:Date"
     . ",dc:Description,dc:Identifier,dc:Language,dc:Source,dc:Subject,dc:Title,dc:Type", ",")
-global Cache := {}, Shown := "", Callback, HookPid := 0, Tb
-global hBox, hDC, Theme, LineH, EtProc := 0, EtIn := 0, EtOut := 0
-global HeldWin := 0          ; top-level window being left-held (0 = none)
+global Xmp_Cache := {}, Xmp_Shown := "", Xmp_Callback, Xmp_HookPid := 0, Xmp_Tb
+global Xmp_hBox, Xmp_hDC, Xmp_hFont, Xmp_Theme, Xmp_LineH, Xmp_EtProc := 0, Xmp_EtIn := 0, Xmp_EtOut := 0
+global Xmp_Held := false, Xmp_Tracked := 0, Xmp_Seen := false, Xmp_Moving := false
 
-Init()
-return
+Xmp_Init()
 
-; Unconditional pass-through hotkeys: the native click/drag is never blocked
-~*LButton::ButtonDown()
-~*LButton Up::ButtonUp()
-
-ButtonDown() {
-    Critical
-    MouseGetPos,,, win, ctrl
-    if (!win)
-        return
-    WinGetClass, cls, ahk_id %win%
-    if !(cls = "dopus.viewpicframe" || cls = "Viewer" || ctrl ~= "i)^Viewer\d+$")
-        return
-    HeldWin := win
-    Tuck()
-    SetTimer, ButtonWatch, 50
-}
-
-ButtonUp() {
-    Critical
-    if (!HeldWin)
-        return
-    HeldWin := 0
-    SetTimer, ButtonWatch, Off
-    Place(hBox, -1)                                ; back on top, wherever the cursor is
-    KeepOnTop()
-}
-
-; Safety net in case the Up event is lost (UAC prompt, lock screen, etc.)
-ButtonWatch() {
-    if !(DllCall("GetAsyncKeyState", "int", 1, "short") & 0x8000)
-        ButtonUp()
-}
-
-; Put the overlay directly below the held window
-Tuck() {
-    if !DllCall("IsWindow", "ptr", HeldWin)
-        return
-    WinGetClass, cls, ahk_id %HeldWin%
-    WinGet, ex, ExStyle, ahk_id %HeldWin%
-    if (cls = "dopus.viewpicframe" && !(ex & 8))
-        Place(HeldWin, -1)
-    Place(hBox, HeldWin)
-}
-
-Init() {
-    Gui, Xmp:New, +HwndhBox +AlwaysOnTop -Caption +ToolWindow -DPIScale +E0x08080020
+Xmp_Init() {
+    Gui, Xmp:New, +HwndXmp_hBox +AlwaysOnTop -Caption +ToolWindow -DPIScale +E0x08080020
     VarSetCapacity(ncm, 504, 0), NumPut(504, ncm, 0, "uint")
     DllCall("SystemParametersInfoW", "uint", 0x29, "uint", 504, "ptr", &ncm, "uint", 0)
-    hDC := DllCall("CreateCompatibleDC", "ptr", 0, "ptr")
-    DllCall("SelectObject", "ptr", hDC, "ptr", DllCall("CreateFontIndirectW", "ptr", &ncm + 408, "ptr"))
+    Xmp_hDC := DllCall("CreateCompatibleDC", "ptr", 0, "ptr")
+    Xmp_hFont := DllCall("CreateFontIndirectW", "ptr", &ncm + 408, "ptr")
+    DllCall("SelectObject", "ptr", Xmp_hDC, "ptr", Xmp_hFont)
     DllCall("LoadLibrary", "str", "uxtheme")
-    Theme := DllCall("uxtheme\OpenThemeData", "ptr", hBox, "wstr", "Window", "ptr")
-    LineH := TextHeight("Ag", BoxW)
+    Xmp_Theme := DllCall("uxtheme\OpenThemeData", "ptr", Xmp_hBox, "wstr", "Window", "ptr")
+    Xmp_LineH := Xmp_TextHeight("Ag", Xmp_BoxW)
 
-    ; ITaskbarList2
-    Tb := ComObjCreate("{56FDF344-FD6D-11d0-958A-006097C9A090}", "{602D4995-B13A-429b-A66E-1935E44F4317}")
-    DllCall(NumGet(NumGet(Tb+0) + 3*A_PtrSize), "ptr", Tb)
+    Xmp_Tb := ComObjCreate("{56FDF344-FD6D-11d0-958A-006097C9A090}", "{602D4995-B13A-429b-A66E-1935E44F4317}")
+    DllCall(NumGet(NumGet(Xmp_Tb+0) + 3*A_PtrSize), "ptr", Xmp_Tb)
 
-    OnExit("Cleanup")
-    EtStart()
-    Callback := RegisterCallback("OnEvent")
-    for _, e in [0x0003, 0x0017, 0x8002, 0x8004]
-        Hook(e, e)
-    WinGet, list, List, %Viewer%
-    Loop, %list%
-        Mark(list%A_Index%, 1)
-    KeepOnTop()
-    Sync()
+    OnExit("Xmp_Cleanup")
+    Xmp_EtStart()
+    Xmp_Callback := RegisterCallback("Xmp_OnEvent")
+    Xmp_Hook(0x0003, 0x0003)    ; foreground
+    Xmp_Hook(0x0016, 0x0017)    ; minimize start/end
+    OnMessage(0x007E, "Xmp_OnDisplayChange")
+    OnMessage(0x00FF, "Xmp_OnInput")
+    WinGet, list, List, %Xmp_Viewer%
+    Loop, %list% {
+        hwnd := list%A_Index%
+        Xmp_Mark(hwnd, 1)
+        WinGet, pid, PID, ahk_id %hwnd%
+        Xmp_Attach(pid)
+    }
+    Xmp_Sync()
 }
 
-Hook(min, max, pid := 0) {
-    return DllCall("SetWinEventHook", "uint", min, "uint", max, "ptr", 0, "ptr", Callback
+Xmp_ListenClicks(on) {
+    static state := false
+    if (on = state)
+        return
+    state := on
+    VarSetCapacity(rid, 8 + A_PtrSize, 0)
+    NumPut(1, rid, 0, "ushort"), NumPut(2, rid, 2, "ushort")    ; mouse
+    NumPut(on ? 0x100 : 0x1, rid, 4, "uint")                   ; listen or remove
+    NumPut(on ? A_ScriptHwnd : 0, rid, 8, "ptr")
+    DllCall("RegisterRawInputDevices", "ptr", &rid, "uint", 1, "uint", 8 + A_PtrSize)
+    Xmp_Held := on && Xmp_LeftDown()
+}
+
+Xmp_LeftDown() {
+    SysGet, swapped, 23
+    return DllCall("GetAsyncKeyState", "int", swapped ? 2 : 1, "short") & 0x8000
+}
+
+Xmp_OnInput(wParam, lParam) {
+    Critical
+    header := 8 + 2 * A_PtrSize, size := header + 24
+    VarSetCapacity(raw, size, 0)
+    if (DllCall("GetRawInputData", "ptr", lParam, "uint", 0x10000003, "ptr", &raw
+        , "uint*", size, "uint", header, "int") < 1)
+        return
+    buttons := NumGet(raw, header + 4, "ushort")
+    if (!(buttons & 0xF))    ; movement or other buttons
+        return
+    SysGet, swapped, 23
+    if (buttons & (swapped ? 0x4 : 0x1)) {
+        Xmp_Held := true
+        DllCall("ShowWindow", "ptr", Xmp_hBox, "int", 0)
+    }
+    if (buttons & (swapped ? 0x8 : 0x2)) {
+        Xmp_Held := false
+        if (Xmp_Shown != "" && Xmp_InSight(WinActive(Xmp_Viewer))) {
+            DllCall("ShowWindow", "ptr", Xmp_hBox, "int", 8)
+            Xmp_Place(Xmp_hBox, -1)
+            Xmp_KeepOnTop()
+        }
+    }
+}
+
+Xmp_InSight(hwnd) {
+    if (!hwnd || !DllCall("IsWindowVisible", "ptr", hwnd) || DllCall("IsIconic", "ptr", hwnd))
+        return false
+    cloaked := 0
+    DllCall("dwmapi\DwmGetWindowAttribute", "ptr", hwnd, "uint", 14, "uint*", cloaked, "uint", 4)
+    if (cloaked)
+        return false
+    VarSetCapacity(rc, 16, 0)
+    DllCall("GetWindowRect", "ptr", hwnd, "ptr", &rc)
+    NumPut(NumGet(rc, 0, "int") + Xmp_MinVisible, rc, 0, "int")
+    NumPut(NumGet(rc, 4, "int") + Xmp_MinVisible, rc, 4, "int")
+    NumPut(NumGet(rc, 8, "int") - Xmp_MinVisible, rc, 8, "int")
+    NumPut(NumGet(rc, 12, "int") - Xmp_MinVisible, rc, 12, "int")
+    return DllCall("MonitorFromRect", "ptr", &rc, "uint", 0, "ptr") != 0
+}
+
+Xmp_Hook(min, max, pid := 0) {
+    return DllCall("SetWinEventHook", "uint", min, "uint", max, "ptr", 0, "ptr", Xmp_Callback
         , "uint", pid, "uint", 0, "uint", 2, "ptr")
 }
 
-OnEvent(hook, event, hwnd, idObject, idChild, thread, time) {
+Xmp_Attach(pid) {
+    static hooks := []
+    if (pid = Xmp_HookPid)
+        return
+    for _, h in hooks
+        DllCall("UnhookWinEvent", "ptr", h)
+    hooks := [Xmp_Hook(0x000A, 0x000B, pid)     ; move/size start, end
+            , Xmp_Hook(0x8001, 0x8003, pid)     ; destroy, show, hide
+            , Xmp_Hook(0x800B, 0x800C, pid)     ; location, title
+            , Xmp_Hook(0x8017, 0x8018, pid)]    ; cloak, uncloak
+    Xmp_HookPid := pid
+}
+
+Xmp_OnEvent(hook, event, hwnd, idObject, idChild, thread, time) {
     Critical
-    if (hwnd != DllCall("GetDesktopWindow", "ptr")) {
-        if (idObject & 0xFFFFFFFF) || DllCall("GetAncestor", "ptr", hwnd, "uint", 2, "ptr") != hwnd
+    if (idObject & 0xFFFFFFFF)
+        return
+    if (hwnd != Xmp_Tracked && hwnd != DllCall("GetDesktopWindow", "ptr")
+        && DllCall("GetAncestor", "ptr", hwnd, "uint", 2, "ptr") != hwnd)
+        return
+    isViewer := hwnd = Xmp_Tracked || WinExist(Xmp_Viewer " ahk_id " hwnd)
+    if (event = 0x000A || event = 0x000B) {
+        if (!isViewer)
             return
-        if (event != 0x8004 && WinExist(Viewer " ahk_id " hwnd))
-            Mark(hwnd, 1)
+        Xmp_Moving := (event = 0x000A)
+        if (!Xmp_Moving)
+            Xmp_Moved(hwnd)
+        return
     }
-    KeepOnTop()
-    if (event = 0x0003 || event = 0x800C)
-        Sync()
+    if (event >= 0x8000 && !isViewer)
+        return
+    if (event = 0x800B) {
+        if (!Xmp_Moving)
+            Xmp_Moved(hwnd)
+        return
+    }
+    if (event = 0x0003)
+        Xmp_Moving := false
+    if (isViewer && DllCall("IsWindow", "ptr", hwnd))
+        Xmp_Mark(hwnd, 1)
+    Xmp_Sync()
 }
 
-Mark(hwnd, on) {                                   ; MarkFullscreenWindow
-    DllCall(NumGet(NumGet(Tb+0) + 8*A_PtrSize), "ptr", Tb, "ptr", hwnd, "int", on)
+Xmp_Moved(hwnd) {
+    if (DllCall("IsWindow", "ptr", hwnd))
+        Xmp_Mark(hwnd, 1)
+    if (Xmp_InSight(WinActive(Xmp_Viewer)) != Xmp_Seen)
+        Xmp_Sync()
 }
 
-Place(hwnd, after) {
+Xmp_OnDisplayChange() {
+    Xmp_Sync()
+}
+
+Xmp_Mark(hwnd, on) {
+    DllCall(NumGet(NumGet(Xmp_Tb+0) + 8*A_PtrSize), "ptr", Xmp_Tb, "ptr", hwnd, "int", on)
+}
+
+Xmp_Place(hwnd, after) {
     DllCall("SetWindowPos", "ptr", hwnd, "ptr", after, "int", 0, "int", 0, "int", 0, "int", 0, "uint", 0x213)
 }
 
-KeepOnTop() {
+Xmp_KeepOnTop() {
     static busy := false
-    if (HeldWin) {                                 ; held: overlay stays underneath
-        Tuck()
-        return
-    }
-    vw := WinExist(Viewer)
+    vw := WinActive(Xmp_Viewer)
     if (busy || !vw || DllCall("IsIconic", "ptr", vw))
         return
     busy := true
     WinGet, ex, ExStyle, ahk_id %vw%
-    if (!(ex & 8) || Covered(vw))
-        Place(vw, -1), Place(hBox, -1), Place(vw, hBox)
+    if (!(ex & 8) || Xmp_Covered(vw))
+        Xmp_Place(vw, -1), Xmp_Place(Xmp_hBox, -1), Xmp_Place(vw, Xmp_hBox)
     busy := false
 }
 
-Covered(vw) {
+Xmp_Covered(vw) {
     DllCall("GetWindowThreadProcessId", "ptr", vw, "uint*", vpid)
-    VarSetCapacity(a, 16), VarSetCapacity(b, 16), VarSetCapacity(c, 16)
+    VarSetCapacity(a, 16, 0), VarSetCapacity(b, 16, 0), VarSetCapacity(c, 16, 0)
     DllCall("GetWindowRect", "ptr", vw, "ptr", &a)
     h := vw, boxAbove := false
     while (h := DllCall("GetWindow", "ptr", h, "uint", 3, "ptr")) {
-        if (h = hBox)
+        if (h = Xmp_hBox)
             boxAbove := true
         DllCall("GetWindowThreadProcessId", "ptr", h, "uint*", pid)
-        if (h = hBox || pid = vpid || !DllCall("IsWindowVisible", "ptr", h))
+        if (h = Xmp_hBox || pid = vpid || !DllCall("IsWindowVisible", "ptr", h))
             continue
         cloaked := 0
         DllCall("dwmapi\DwmGetWindowAttribute", "ptr", h, "uint", 14, "uint*", cloaked, "uint", 4)
@@ -147,16 +201,17 @@ Covered(vw) {
         if (!cloaked && DllCall("IntersectRect", "ptr", &c, "ptr", &a, "ptr", &b))
             return true
     }
-    return !boxAbove && DllCall("IsWindowVisible", "ptr", hBox)
+    return !boxAbove && DllCall("IsWindowVisible", "ptr", Xmp_hBox)
 }
 
-Hide() {
-    DllCall("ShowWindow", "ptr", hBox, "int", 0)
-    Shown := ""
+Xmp_Hide() {
+    DllCall("ShowWindow", "ptr", Xmp_hBox, "int", 0)
+    Xmp_Shown := ""
 }
 
-Sync() {
+Xmp_Sync() {
     static busy := false, again := false
+    SetBatchLines, -1
     if (busy) {
         again := true
         return
@@ -164,46 +219,47 @@ Sync() {
     busy := true
     Loop {
         again := false
-        stale := Refresh()
+        stale := Xmp_Refresh()
     } Until !(stale || again)
+    Xmp_KeepOnTop()
     busy := false
 }
 
-Refresh() {
-    static nameHook := 0
-    if !(hwnd := WinActive(Viewer))
-        return Hide()
-    WinGet, pid, PID, ahk_id %hwnd%
-    if (pid != HookPid) {
-        if (nameHook)
-            DllCall("UnhookWinEvent", "ptr", nameHook)
-        nameHook := Hook(0x800B, 0x800C, pid), HookPid := pid
+Xmp_Refresh() {
+    hwnd := WinActive(Xmp_Viewer)
+    Xmp_ListenClicks(hwnd != 0)
+    if (hwnd) {
+        Xmp_Tracked := hwnd
+        WinGet, pid, PID, ahk_id %hwnd%
+        Xmp_Attach(pid)
     }
-    path := ViewerFile(hwnd)
+    Xmp_Seen := Xmp_InSight(hwnd)
+    if (!Xmp_Seen)
+        return Xmp_Hide()
+    path := Xmp_ViewerFile(hwnd)
     if (path = "")
-        return Hide()
+        return Xmp_Hide()
     FileGetTime, modified, %path%
     id := path "|" modified
-    if (hwnd "|" id = Shown)
+    if (hwnd "|" id = Xmp_Shown)
         return
-    Hide()
-    if !(fields := Cache[id]) {
-        if !(fields := ReadXmp(path))
+    Xmp_Hide()
+    if !(fields := Xmp_Cache[id]) {
+        if !(fields := Xmp_Read(path))
             return
-        if (Cache.Count() >= 500)
-            Cache := {}
-        Cache[id] := fields
+        if (Xmp_Cache.Count() >= 500)
+            Xmp_Cache := {}
+        Xmp_Cache[id] := fields
     }
-    if (WinActive(Viewer) != hwnd || ViewerFile(hwnd) != path)
+    if (WinActive(Xmp_Viewer) != hwnd || !Xmp_InSight(hwnd) || Xmp_ViewerFile(hwnd) != path)
         return true
     if (fields.Length()) {
-        Draw(fields)
-        Shown := hwnd "|" id
+        Xmp_Shown := hwnd "|" id
+        Xmp_Draw(fields)
     }
 }
 
-; Exact file in the title only; no guessing, no archives
-ViewerFile(hwnd) {
+Xmp_ViewerFile(hwnd) {
     WinGetTitle, title, ahk_id %hwnd%
     title := Trim(title)
     if (SubStr(title, 1, 2) != "\\" && (p := RegExMatch(title, "[A-Za-z]:[\\/]")))
@@ -214,8 +270,8 @@ ViewerFile(hwnd) {
     return title
 }
 
-ReadXmp(path) {
-    raw := EtQuery("-G1`n-s`n-XMP:all`n-api`nFilter=s/\r?\n/<br>/g`n-charset`nfilename=UTF8`n" path "`n-execute`n")
+Xmp_Read(path) {
+    raw := Xmp_EtQuery("-G1`n-s`n-XMP:all`n-api`nFilter=s/\r?\n/<br>/g`n-charset`nfilename=UTF8`n" path "`n-execute`n")
     if (raw = "")
         return
     tags := {}, names := {}, fields := []
@@ -229,7 +285,7 @@ ReadXmp(path) {
         if (!names.HasKey(m2))
             names[m2] := r
     }
-    for _, want in Wanted {
+    for _, want in Xmp_Wanted {
         r := tags.HasKey(want) ? tags[want] : names[RegExReplace(want, "^.*:")]
         if (IsObject(r) && !r.used)
             fields.Push(r), r.used := true
@@ -237,118 +293,130 @@ ReadXmp(path) {
     return fields
 }
 
-EtStart() {
-    if (EtProc)
+Xmp_EtStart() {
+    if (Xmp_EtProc)
         return true
     x64 := A_PtrSize = 8
     VarSetCapacity(sa, A_PtrSize * 3, 0)
     NumPut(A_PtrSize * 3, sa, 0, "uint"), NumPut(1, sa, A_PtrSize * 2, "int")
-    DllCall("CreatePipe", "ptr*", inR, "ptr*", EtIn, "ptr", &sa, "uint", 65536)
-    DllCall("CreatePipe", "ptr*", EtOut, "ptr*", outW, "ptr", &sa, "uint", 65536)
-    DllCall("SetHandleInformation", "ptr", EtIn, "uint", 1, "uint", 0)
-    DllCall("SetHandleInformation", "ptr", EtOut, "uint", 1, "uint", 0)
+    DllCall("CreatePipe", "ptr*", inR, "ptr*", Xmp_EtIn, "ptr", &sa, "uint", 65536)
+    DllCall("CreatePipe", "ptr*", Xmp_EtOut, "ptr*", outW, "ptr", &sa, "uint", 65536)
+    DllCall("SetHandleInformation", "ptr", Xmp_EtIn, "uint", 1, "uint", 0)
+    DllCall("SetHandleInformation", "ptr", Xmp_EtOut, "uint", 1, "uint", 0)
     VarSetCapacity(si, size := x64 ? 104 : 68, 0), NumPut(size, si, 0, "uint")
     NumPut(0x100, si, x64 ? 60 : 44, "uint")
     NumPut(inR, si, x64 ? 80 : 56, "ptr")
     NumPut(outW, si, x64 ? 88 : 60, "ptr")
     NumPut(outW, si, x64 ? 96 : 64, "ptr")
     VarSetCapacity(pi, A_PtrSize * 2 + 8, 0)
-    cmd := """" ExifTool """ -stay_open True -@ -"
+    cmd := """" Xmp_ExifTool """ -stay_open True -@ -"
     ok := DllCall("CreateProcessW", "ptr", 0, "str", cmd, "ptr", 0, "ptr", 0, "int", 1
         , "uint", 0x08000000, "ptr", 0, "ptr", 0, "ptr", &si, "ptr", &pi)
     DllCall("CloseHandle", "ptr", inR), DllCall("CloseHandle", "ptr", outW)
     if (!ok)
-        return EtStop()
-    EtProc := NumGet(pi, 0, "ptr")
+        return Xmp_EtStop()
+    Xmp_EtProc := NumGet(pi, 0, "ptr")
     DllCall("CloseHandle", "ptr", NumGet(pi, A_PtrSize, "ptr"))
     return true
 }
 
-EtSend(text) {
+Xmp_EtSend(text) {
     VarSetCapacity(buf, StrPut(text, "UTF-8"), 0)
     n := StrPut(text, &buf, "UTF-8") - 1
-    return DllCall("WriteFile", "ptr", EtIn, "ptr", &buf, "uint", n, "uint*", done, "ptr", 0)
+    return DllCall("WriteFile", "ptr", Xmp_EtIn, "ptr", &buf, "uint", n, "uint*", done, "ptr", 0)
 }
 
-EtQuery(args) {
+Xmp_EtQuery(args) {
     static buf, cap := 1048576, init := VarSetCapacity(buf, cap, 0)
-    if (!EtStart() || !EtSend(args))
-        return EtStop()
+    if (!Xmp_EtStart() || !Xmp_EtSend(args))
+        return Xmp_EtStop()
     len := 0
-    while (len < cap && DllCall("ReadFile", "ptr", EtOut, "ptr", &buf + len
+    while (len < cap && DllCall("ReadFile", "ptr", Xmp_EtOut, "ptr", &buf + len
         , "uint", cap - len, "uint*", got, "ptr", 0) && got) {
         len += got
+        if (got >= 7) {
+            tail := StrGet(&buf + Max(0, len - 32), Min(len, 32), "UTF-8")
+            if InStr(tail, "{ready}")
+                return StrGet(&buf, len, "UTF-8")
+        }
+    }
+    if (len > 0) {
         raw := StrGet(&buf, len, "UTF-8")
         if InStr(raw, "{ready}")
             return raw
     }
-    EtStop()
+    Xmp_EtStop()
 }
 
-EtStop() {
-    if (EtProc) {
-        EtSend("-stay_open`nFalse`n")
-        DllCall("CloseHandle", "ptr", EtProc)
+Xmp_EtStop() {
+    if (Xmp_EtProc) {
+        Xmp_EtSend("-stay_open`nFalse`n")
+        DllCall("CloseHandle", "ptr", Xmp_EtProc)
     }
-    for _, h in [EtIn, EtOut]
+    for _, h in [Xmp_EtIn, Xmp_EtOut]
         if (h)
             DllCall("CloseHandle", "ptr", h)
-    EtProc := EtIn := EtOut := 0
+    Xmp_EtProc := Xmp_EtIn := Xmp_EtOut := 0
 }
 
-Cleanup() {
-    WinGet, list, List, %Viewer%
+Xmp_Cleanup() {
+    Xmp_ListenClicks(false)
+    WinGet, list, List, %Xmp_Viewer%
     Loop, %list% {
-        Mark(list%A_Index%, 0)
+        Xmp_Mark(list%A_Index%, 0)
         WinSet, AlwaysOnTop, Off, % "ahk_id " list%A_Index%
     }
-    EtStop()
+    Xmp_EtStop()
+    if (Xmp_hFont)
+        DllCall("DeleteObject", "ptr", Xmp_hFont)
+    if (Xmp_hDC)
+        DllCall("DeleteDC", "ptr", Xmp_hDC)
 }
 
-SetRect(ByRef rc, x, y, w, h) {
-    VarSetCapacity(rc, 16, 0)
+Xmp_WriteRect(ByRef rc, x, y, w, h) {
     NumPut(x, rc, 0, "int"), NumPut(y, rc, 4, "int")
     NumPut(x + w, rc, 8, "int"), NumPut(y + h, rc, 12, "int")
 }
 
-TextHeight(text, width) {
-    SetRect(rc, 0, 0, width, 0)
-    return DllCall("DrawTextW", "ptr", hDC, "wstr", text, "int", -1, "ptr", &rc, "uint", 0x2C10)
+Xmp_TextHeight(text, width) {
+    static rc, init := VarSetCapacity(rc, 16, 0)
+    Xmp_WriteRect(rc, 0, 0, width, 0)
+    return DllCall("DrawTextW", "ptr", Xmp_hDC, "wstr", text, "int", -1, "ptr", &rc, "uint", 0x2C10)
 }
 
-DrawLine(text, x, y, w, h, flags) {
-    static size := 56 + 2 * A_PtrSize
-    SetRect(rc, x, y, w, h), VarSetCapacity(opt, size, 0)
-    NumPut(size, opt, 0, "uint"), NumPut(0x2001, opt, 4, "uint"), NumPut(0xFFFFFF, opt, 8, "uint")
-    DllCall("uxtheme\DrawThemeTextEx", "ptr", Theme, "ptr", hDC, "int", 0, "int", 0
+Xmp_DrawLine(text, x, y, w, h, flags) {
+    static rc, opt, size := 56 + 2 * A_PtrSize
+    static init := (VarSetCapacity(rc, 16, 0), VarSetCapacity(opt, size, 0), NumPut(size, opt, 0, "uint"), NumPut(0x2001, opt, 4, "uint"), NumPut(0xFFFFFF, opt, 8, "uint"))
+    Xmp_WriteRect(rc, x, y, w, h)
+    DllCall("uxtheme\DrawThemeTextEx", "ptr", Xmp_Theme, "ptr", Xmp_hDC, "int", 0, "int", 0
         , "wstr", text, "int", -1, "uint", flags, "ptr", &rc, "ptr", &opt)
 }
 
-Draw(fields) {
-    col := BoxW * LabelPct // 100, rows := [], full := [], total := 0
+Xmp_Draw(fields) {
+    col := Xmp_BoxW * Xmp_LabelPct // 100, rows := [], full := [], total := 0
     for _, f in fields {
-        h := Max(TextHeight(f.val, BoxW - col), LineH)
+        h := Max(Xmp_TextHeight(f.val, Xmp_BoxW - col), Xmp_LineH)
         rows.Push(h), full.Push(h), total += h
     }
     while (total > A_ScreenHeight) {
-        best := 0, bestH := 2 * LineH
+        best := 0, bestH := 2 * Xmp_LineH
         for i, h in rows
             if (h >= bestH)
                 best := i, bestH := h
         if (!best)
             break
-        rows[best] -= LineH, total -= LineH
+        rows[best] -= Xmp_LineH, total -= Xmp_LineH
     }
     height := Min(total, A_ScreenHeight)
 
     VarSetCapacity(bi, 40, 0)
-    NumPut(40, bi, 0, "uint"), NumPut(BoxW, bi, 4, "int"), NumPut(-height, bi, 8, "int")
+    NumPut(40, bi, 0, "uint"), NumPut(Xmp_BoxW, bi, 4, "int"), NumPut(-height, bi, 8, "int")
     NumPut(1, bi, 12, "ushort"), NumPut(32, bi, 14, "ushort")
-    hbm := DllCall("CreateDIBSection", "ptr", hDC, "ptr", &bi, "uint", 0, "ptr*", bits, "ptr", 0, "uint", 0, "ptr")
-    old := DllCall("SelectObject", "ptr", hDC, "ptr", hbm, "ptr")
+    hbm := DllCall("CreateDIBSection", "ptr", Xmp_hDC, "ptr", &bi, "uint", 0, "ptr*", bits, "ptr", 0, "uint", 0, "ptr")
+    old := DllCall("SelectObject", "ptr", Xmp_hDC, "ptr", hbm, "ptr")
 
-    NumPut(0xAA000000, bits + 0, "uint")           ; translucent black
-    done := 4, bytes := BoxW * height * 4
+    NumPut(0xAA000000, bits + 0, "uint")
+    done := 4, bytes := Xmp_BoxW * height * 4
     while (done < bytes) {
         n := Min(done, bytes - done)
         DllCall("RtlMoveMemory", "ptr", bits + done, "ptr", bits, "ptr", n)
@@ -357,18 +425,18 @@ Draw(fields) {
 
     y := 0
     for i, f in fields {
-        DrawLine(f.label, 0, y, col - Gap, LineH, 0x8822)
-        DrawLine(f.val, col, y, BoxW - col, rows[i], rows[i] < full[i] ? 0xA810 : 0x2810)
+        Xmp_DrawLine(f.label, 0, y, col - Xmp_Gap, Xmp_LineH, 0x8822)
+        Xmp_DrawLine(f.val, col, y, Xmp_BoxW - col, rows[i], rows[i] < full[i] ? 0xA810 : 0x2810)
         y += rows[i]
     }
 
     VarSetCapacity(pos, 8, 0)
-    VarSetCapacity(size, 8, 0), NumPut(BoxW, size, 0, "int"), NumPut(height, size, 4, "int")
-    DllCall("UpdateLayeredWindow", "ptr", hBox, "ptr", 0, "ptr", &pos, "ptr", &size
-        , "ptr", hDC, "ptr", &pos, "uint", 0, "uint*", 0x01FF0000, "uint", 2)
-    ; Show beneath the held window while the button is down, otherwise topmost
-    after := (HeldWin && DllCall("IsWindow", "ptr", HeldWin)) ? HeldWin : -1
-    DllCall("SetWindowPos", "ptr", hBox, "ptr", after, "int", 0, "int", 0, "int", 0, "int", 0, "uint", 0x53)
-    DllCall("SelectObject", "ptr", hDC, "ptr", old, "ptr")
+    VarSetCapacity(size, 8, 0), NumPut(Xmp_BoxW, size, 0, "int"), NumPut(height, size, 4, "int")
+    DllCall("UpdateLayeredWindow", "ptr", Xmp_hBox, "ptr", 0, "ptr", &pos, "ptr", &size
+        , "ptr", Xmp_hDC, "ptr", &pos, "uint", 0, "uint*", 0x01FF0000, "uint", 2)
+    Xmp_Held := Xmp_Held && Xmp_LeftDown()
+    flags := Xmp_Held ? 0x13 : 0x53
+    DllCall("SetWindowPos", "ptr", Xmp_hBox, "ptr", -1, "int", 0, "int", 0, "int", 0, "int", 0, "uint", flags)
+    DllCall("SelectObject", "ptr", Xmp_hDC, "ptr", old, "ptr")
     DllCall("DeleteObject", "ptr", hbm)
 }
