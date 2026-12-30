@@ -2628,93 +2628,6 @@ static HANDLE ExtractToTemp(const wchar_t* zip, UINT32 index, const StopFlag& st
     return INVALID_HANDLE_VALUE;
 }
 
-// ================================================================ Page cache
-
-static std::atomic<int> g_viewers{ 0 };
-
-// Identifies one version of a file; empty if it cannot be read.
-static std::wstring FileStamp(const wchar_t* path)
-{
-    WIN32_FILE_ATTRIBUTE_DATA a = {};
-    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &a)) return std::wstring();
-    std::wstring s = path;
-    if (!s.empty()) CharLowerBuffW(&s[0], (DWORD)s.size());
-    s += L"|" + std::to_wstring(a.nFileSizeHigh) + L"." + std::to_wstring(a.nFileSizeLow);
-    s += L"|" + std::to_wstring(a.ftLastWriteTime.dwHighDateTime) + L"." +
-         std::to_wstring(a.ftLastWriteTime.dwLowDateTime);
-    return s;
-}
-
-// Recently decoded pages (or their encoded bytes). Holds no file handles.
-struct PageCache {
-    struct Item {
-        std::wstring key;
-        std::shared_ptr<Picture> picture;
-        Bytes bytes;
-        size_t size = 0;
-    };
-    CRITICAL_SECTION cs;
-    std::deque<Item> items; // newest first
-    size_t total = 0, budget = 0;
-
-    PageCache()
-    {
-        InitializeCriticalSection(&cs);
-        MEMORYSTATUSEX m = {};
-        m.dwLength = sizeof(m);
-        GlobalMemoryStatusEx(&m);
-        const unsigned long long most = sizeof(void*) == 4 ? 256ull << 20 : 768ull << 20;
-        budget = (size_t)std::min<unsigned long long>(m.ullAvailPhys / 4, most);
-    }
-
-    bool Find(const std::wstring& key, Item& out)
-    {
-        if (key.empty()) return false;
-        Lock lock(cs);
-        for (auto it = items.begin(); it != items.end(); ++it) {
-            if (it->key != key) continue;
-            out = *it;
-            items.erase(it);
-            items.push_front(out);
-            return true;
-        }
-        return false;
-    }
-
-    void Put(const std::wstring& key, std::shared_ptr<Picture> picture, Bytes bytes)
-    {
-        if (key.empty() || (!picture && !bytes)) return;
-        const size_t size = picture ? picture->full.pixels.size() : bytes->size();
-        if (size > budget) return;
-        Lock lock(cs);
-        for (auto it = items.begin(); it != items.end(); ++it) {
-            if (it->key != key) continue;
-            total -= it->size;
-            items.erase(it);
-            break;
-        }
-        items.push_front({ key, std::move(picture), std::move(bytes), size });
-        total += size;
-        while (items.size() > 8 || total > budget) {
-            total -= items.back().size;
-            items.pop_back();
-        }
-    }
-
-    void Flush()
-    {
-        Lock lock(cs);
-        items.clear();
-        total = 0;
-    }
-};
-
-static PageCache& Cache()
-{
-    static PageCache* cache = new PageCache;
-    return *cache;
-}
-
 // ================================================================ Sessions
 
 // One open file (a ZIP archive, a PDF, a PSD or a standalone image), or one PDF or
@@ -2725,7 +2638,6 @@ struct Session {
     std::shared_ptr<PdfDocument> pdf; // used for PDF files only
     std::shared_ptr<PsdDocument> psd; // used for PSD files only
     std::wstring path, single; // full path and file name
-    std::wstring key; // cache identity
     SIZE screen = {};
     size_t pages = 1;
 
@@ -2781,7 +2693,6 @@ struct Session {
     {
         path = file;
         single = PathFindFileNameW(file);
-        key = FileStamp(file);
         screen = monitor;
         if (IsPdf(file)) {
             pdf = std::make_shared<PdfDocument>();
@@ -2834,41 +2745,8 @@ struct Session {
         return data;
     }
 
-    std::wstring PageKey(size_t page) const
-    {
-        if (key.empty()) return key;
-        return key + L"#" + std::to_wstring(page) + L"/" + std::to_wstring(screen.cx) +
-               L"x" + std::to_wstring(screen.cy);
-    }
-
-    // A page from the cache, or decoded and remembered.
-    std::shared_ptr<Picture> LoadPage(size_t page, const StopFlag& cancel)
-    {
-        try {
-            if (psd) { // the layer list is needed even when the pixels are cached
-                Lock lock(decodeLock);
-                if (!psd->handle && !psd->Load(path.c_str(), screen)) return nullptr;
-            }
-            const std::wstring id = PageKey(page);
-            PageCache::Item hit;
-            if (Cache().Find(id, hit)) {
-                if (hit.picture) return hit.picture;
-                auto again = std::make_shared<Picture>(); // a new animation player
-                if (hit.bytes && Decode(hit.bytes, *again, screen, cancel)) return again;
-            }
-            auto pic = DecodePage(page, cancel);
-            if (pic && !cancel) {
-                if (pic->anim) Cache().Put(id, nullptr, pic->anim->data);
-                else Cache().Put(id, pic, nullptr);
-            }
-            return pic;
-        } catch (...) {
-            return nullptr;
-        }
-    }
-
     // Decodes one page; null on any failure.
-    std::shared_ptr<Picture> DecodePage(size_t page, const StopFlag& cancel)
+    std::shared_ptr<Picture> LoadPage(size_t page, const StopFlag& cancel)
     {
         try {
             auto pic = std::make_shared<Picture>();
@@ -2986,18 +2864,10 @@ struct DecodeJob {
             picture = session->LoadPage(page, cancel);
             return;
         }
-        const std::wstring key = session->key.empty()
-            ? std::wstring() : session->key + L"@" + std::to_wstring(page);
-        PageCache::Item hit;
-        Bytes bytes = Cache().Find(key, hit) ? hit.bytes : nullptr;
-        if (!bytes) {
-            bytes = session->Read(page, cancel);
-            if (bytes && !cancel) Cache().Put(key, nullptr, bytes);
-        }
+        Bytes bytes = session->Read(page, cancel);
         if (!bytes || cancel) return;
         auto doc = std::make_shared<Session>();
-        if (!doc->OpenEmbedded(session->Name(page), bytes, screen)) return;
-        doc->key = key;
+        if (!doc->OpenEmbedded(session->Name(page), std::move(bytes), screen)) return;
         inner = doc;
         const long long last = (long long)doc->pages - 1;
         sub = (size_t)(start == kLastPage ? last : std::clamp(start, 0LL, last));
@@ -3857,6 +3727,7 @@ struct Viewer {
     size_t sub = 0; // page of the PDF inside a ZIP
     bool pending = false; // a step is posted but not yet handled
     bool arrived = false; // 'shown' is the requested picture, not the previous one
+    bool presenting = true; // shut until the requested view (or failure) is up
     std::wstring message;
     int wheel = 0;
     std::shared_ptr<DecodeJob> job; // what the window is waiting for
@@ -4504,7 +4375,7 @@ static void UpdateOverlay(HWND hwnd, Viewer* v)
 
 // ================================================================ Rendering
 
-static void ReleaseTurn(HWND hwnd); // defined with the input gate
+static void Presented(HWND hwnd, Viewer* v); // defined with the input gate
 
 // Draws the viewer window: the media, then the UI texture.
 static void Render(HWND hwnd, Viewer* v)
@@ -4513,7 +4384,7 @@ static void Render(HWND hwnd, Viewer* v)
     const bool picture = v->shown && !IsRectEmpty(&v->view);
     if (!picture && v->message.empty()) return; // nothing to draw: never clear to black
     v->rendering = true;
-    bool changed = false;
+    bool changed = false, retry = false;
     D2dSurface& s = v->main;
     if (s.Prepare(v->factory.get(), hwnd, changed)) {
         if (changed) v->uiDirty = true;
@@ -4536,15 +4407,17 @@ static void Render(HWND hwnd, Viewer* v)
         if (!zooming && s.ui && !v->boxes.empty()) s.DrawUi();
         if (!s.End()) {
             v->uiDirty = true;
+            // A lost target queues another paint: release on that one.
+            retry = GetUpdateRect(hwnd, nullptr, FALSE) != FALSE;
         } else if (!v->zooming && v->unclipped) { // the fitted picture is up again
             v->unclipped = false;
             ClipFrame(hwnd, v);
         }
     }
     v->rendering = false;
-    // If another paint is pending (lost device, new region), release on that one.
-    if (picture && v->arrived && !GetUpdateRect(hwnd, nullptr, FALSE))
-        ReleaseTurn(hwnd); // last: v is not used after this
+    const bool loading = v->job || (v->media && !v->arrived);
+    if (!retry && !loading && (v->arrived ? picture : !v->message.empty()))
+        Presented(hwnd, v); // last: v is not used after this
 }
 
 // ================================================================ Fullscreen zoom
@@ -4699,7 +4572,8 @@ static bool IsStepKey(WPARAM key)
     return IsBackKey(key) || key == VK_RIGHT || key == VK_DOWN || key == VK_NEXT;
 }
 
-static bool AnyTurn() { return Turning(-1) || Turning(1); }
+// Also true while any view on this thread is still loading or unpainted.
+static bool AnyTurn() { return t_gate.loading || Turning(-1) || Turning(1); }
 
 // True if an auto-repeat must be ignored.
 static bool StaleRepeat(WPARAM key)
@@ -4723,39 +4597,58 @@ static bool IsKeyPress(UINT message)
 
 static HWND ViewerFor(HWND target); // defined with the keyboard hook
 
-// After a file turn, discards queued input that repeats it. Reversals are kept.
-static void FlushStepKeys(int dir)
+// Cursor keys and Backspace in a text box are editing, not navigation.
+static bool InTextBox(HWND hwnd)
 {
-    if (!dir || t_gate.flushing) return;
+    wchar_t cls[64] = {};
+    GetClassNameW(hwnd, cls, 64);
+    return StrStrIW(cls, L"Edit") != nullptr;
+}
+
+// Discards navigation input that was queued while the gate was shut.
+static void FlushStepKeys()
+{
+    if (t_gate.flushing) return;
     t_gate.flushing = true;
-    MSG msg;
-    while (PeekMessageW(&msg, nullptr, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE) &&
-           IsKeyPress(msg.message) && IsStepKey(msg.wParam)) {
-        const bool up = msg.message == WM_KEYUP || msg.message == WM_SYSKEYUP;
-        if (!up && (IsBackKey(msg.wParam) ? -1 : 1) != dir) break;
-        if (up && msg.wParam == t_gate.heldKey) t_gate.heldKey = 0;
-        MSG removed;
-        if (!PeekMessageW(&removed, nullptr, msg.message, msg.message, PM_REMOVE)) break;
+    MSG msg, removed;
+    while (PeekMessageW(&msg, nullptr, WM_KEYDOWN, WM_KEYDOWN, PM_NOREMOVE) &&
+           IsStepKey(msg.wParam) && !InTextBox(msg.hwnd)) {
+        if (!PeekMessageW(&removed, msg.hwnd, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE)) break;
     }
     while (PeekMessageW(&msg, nullptr, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_NOREMOVE) &&
-           ViewerFor(msg.hwnd) &&
-           (GET_WHEEL_DELTA_WPARAM(msg.wParam) > 0 ? -1 : 1) == dir) {
-        MSG removed;
+           ViewerFor(msg.hwnd)) {
         if (!PeekMessageW(&removed, msg.hwnd, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE))
             break;
     }
     t_gate.flushing = false;
 }
 
-// The requested file is on screen: drop queued repeats and accept the next step.
+// The view is complete: drop queued input and accept the next step.
 static void ReleaseTurn(HWND hwnd)
 {
-    const int dir = t_gate.turning;
-    if (!dir || !t_gate.loading) return; // an unanswered turn stays shut
+    if (!t_gate.loading || t_gate.owner != hwnd) return; // unanswered turns stay shut
     t_gate.turning = 0;
     t_gate.loading = false;
     KillTimer(hwnd, kTurnTimer);
-    FlushStepKeys(dir);
+    FlushStepKeys();
+}
+
+// Shuts the gate for a new file, entry or page.
+static void BeginView(HWND hwnd, Viewer* v)
+{
+    if (!Turning(t_gate.turning)) t_gate.turning = 0; // never revive an expired turn
+    v->presenting = true;
+    v->wheel = 0;
+    t_gate.loading = true;
+    t_gate.owner = hwnd;
+}
+
+// May pump sent messages, so the caller must not assume v survives.
+static void Presented(HWND hwnd, Viewer* v)
+{
+    if (!v->presenting) return;
+    v->presenting = false;
+    ReleaseTurn(hwnd);
 }
 
 // ================================================================ Pages
@@ -4821,11 +4714,11 @@ static void NotifySize(HWND hwnd, Viewer* v)
 }
 
 // A hidden or empty window gets no paint, so it must not hold the turn gate.
-static void ReleaseIfUnseen(HWND hwnd, const Viewer* v)
+static void ReleaseIfUnseen(HWND hwnd, Viewer* v)
 {
     if (!IsWindowVisible(hwnd) || IsIconic(GetAncestor(hwnd, GA_ROOT)) ||
         IsRectEmpty(&v->view))
-        ReleaseTurn(hwnd);
+        Presented(hwnd, v);
 }
 
 // Paints the picture before returning.
@@ -4843,7 +4736,7 @@ static void Display(HWND hwnd, Viewer* v, std::shared_ptr<Picture> picture)
     NotifySize(hwnd, v); // before painting; a resize arrives as WM_SIZE
     UpdateZoom(hwnd, v, ClientCursor(hwnd), true);
     RedrawNow(hwnd);
-    ReleaseIfUnseen(hwnd, v);
+    if (ViewerData(hwnd) == v) ReleaseIfUnseen(hwnd, v);
 }
 
 // Stops audio or video and releases its mouse state.
@@ -4878,7 +4771,7 @@ static void ShowFailure(HWND hwnd, Viewer* v)
     EndZoom(hwnd, v);
     ClipFrame(hwnd, v);
     RedrawNow(hwnd);
-    ReleaseTurn(hwnd);
+    if (ViewerData(hwnd) == v) Presented(hwnd, v); // if no paint could happen
 }
 
 static void Retire(Viewer* v, std::shared_ptr<Session> s)
@@ -4969,6 +4862,7 @@ static void Request(HWND hwnd, Viewer* v, std::shared_ptr<Session> doc, size_t i
 {
     DropJob(v->job);
     v->arrived = false;
+    BeginView(hwnd, v);
     auto job = NewJob(hwnd);
     job->session = std::move(doc);
     job->page = index;
@@ -4984,8 +4878,8 @@ static void ShowEntry(HWND hwnd, Viewer* v, long long start)
     DropJob(v->job);
     DropInner(hwnd, v);
     KillTimer(hwnd, kAnimTimer);
-    v->wheel = 0;
     v->arrived = false;
+    BeginView(hwnd, v);
     Session& outer = *v->session;
     const bool zipped = !outer.archive.pages.empty();
     const wchar_t* name = outer.Name(v->page).c_str();
@@ -5050,12 +4944,18 @@ static void ShowPage(HWND hwnd, Viewer* v, long long page, long long sub)
     } else {
         v->page = (size_t)page;
         ShowEntry(hwnd, v, sub);
-        Reap(v);
+        if (ViewerData(hwnd) == v) Reap(v);
     }
 }
 
 // True until the requested picture has arrived.
 static bool Loading(const Viewer* v) { return v->job || (v->media && !v->arrived); }
+
+// True while no navigation input may be accepted.
+static bool Busy(const Viewer* v)
+{
+    return v->presenting || v->pending || Loading(v) || AnyTurn();
+}
 
 // Input is added up and handled by one posted message, so none is lost.
 static void StepPage(HWND hwnd, Viewer* v, int steps, bool jump)
@@ -5144,7 +5044,7 @@ static void Jump(HWND hwnd, Viewer* v, int dir)
 // Nothing new is accepted until the current picture is up.
 static void QueueSteps(HWND hwnd, Viewer* v, int steps)
 {
-    if (!Loading(v) && !AnyTurn()) StepPage(hwnd, v, steps);
+    if (!Busy(v)) StepPage(hwnd, v, steps);
 }
 
 // ================================================================ Input
@@ -5200,11 +5100,11 @@ static bool HandleWheel(HWND hwnd, Viewer* v, WPARAM wp)
         v->media->SeekBy(delta > 0 ? -kSeekStep : kSeekStep);
         return true;
     }
-    if (!v->session && !v->media && !v->job && !AnyTurn()) return false;
-    if (Loading(v) || AnyTurn()) { // swallowed, not queued
+    if (Busy(v)) { // swallowed, not queued
         v->wheel = 0;
         return true;
     }
+    if (!v->session && !v->media && !v->job) return false;
     if ((delta < 0) != (v->wheel < 0)) v->wheel = 0; // direction changed
     v->wheel += delta; // high-resolution wheels send fractions of a notch
     const int steps = -(v->wheel / WHEEL_DELTA);
@@ -5252,12 +5152,11 @@ static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags)
     // Swallowed even with no file open, so Opus cannot act on a stale repeat.
     const bool step = IsStepKey(key);
     const bool repeat = (flags & (1L << 30)) != 0;
-    if (step && repeat &&
-        (key != t_gate.heldKey || v->pending || Loading(v) || StaleRepeat(key)))
+    if (step && repeat && (key != t_gate.heldKey || StaleRepeat(key)))
         return true;
-    const bool fresh = step && !repeat;
-    if (fresh) t_gate.heldKey = key;
-    if (!v->session && !v->media && !v->job && !(fresh && AnyTurn())) return false;
+    if (step && !repeat) t_gate.heldKey = key;
+    if (step && Busy(v)) return true;
+    if (!v->session && !v->media && !v->job) return false;
 
     if (key == VK_ESCAPE) {
         if (!v->zooming) return false; // let Opus close the viewer as usual
@@ -5272,7 +5171,7 @@ static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags)
 
     // Jumps stay inside the current archive or PDF.
     const bool home = key == VK_HOME;
-    if (Loading(v) || AnyTurn()) return true;
+    if (Busy(v)) return true;
     if (!v->session) return false;
     bool there = v->page == (home ? 0 : v->session->pages - 1);
     if (there && v->inner && v->inner->pdf)
@@ -5322,7 +5221,7 @@ static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
         if (Viewer* v = ViewerData(viewer)) {
             if (m->wParam != VK_SPACE && HandleKey(viewer, v, m->wParam, m->lParam))
                 m->message = WM_NULL; // consumed
-        } else if (IsStepKey(m->wParam) &&
+        } else if (IsStepKey(m->wParam) && !InTextBox(m->hwnd) &&
                    (AnyTurn() ||
                     ((m->lParam & (1L << 30)) && StaleRepeat(m->wParam)))) {
             // heldKey is not required here: the file list keeps its own key repeat.
@@ -5364,6 +5263,7 @@ static void Clear(HWND hwnd, Viewer* v)
 {
     KillTimer(hwnd, kCounterTimer);
     Unload(hwnd, v);
+    v->presenting = false;
     AbandonTurn(hwnd); // also covers WM_DESTROY, which calls Clear
     v->shown.reset();
     SetRectEmpty(&v->view);
@@ -5378,20 +5278,20 @@ static void Clear(HWND hwnd, Viewer* v)
 static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
 {
     // True if this file was reached by going past the previous or next end.
-    const bool turned = AnyTurn();
+    const bool turned = t_gate.turning != 0 && Turning(t_gate.turning);
 
     Unload(hwnd, v);
     Reap(v);
-    if (turned) { // Opus answered: now only presentation opens the gate
+    if (turned) { // Opus answered
         t_gate.loading = true;
-        t_gate.owner = hwnd;
         KillTimer(hwnd, kTurnTimer);
     } else {
         t_gate.turning = 0;
-        t_gate.loading = false;
     }
+    BeginView(hwnd, v); // only presentation opens the gate
     auto fail = [&]() -> BOOL {
         Clear(hwnd, v);
+        FlushStepKeys();
         return FALSE;
     };
     if (!path) return fail();
@@ -5497,21 +5397,23 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CREATE:
         GetCursorPos(&v->last);
         v->factory = CreateD2dFactory();
-        ++g_viewers;
         v->keys = SetWindowsHookExW(WH_GETMESSAGE, KeyHook, nullptr, GetCurrentThreadId());
         v->closing = SetWindowsHookExW(WH_CALLWNDPROC, CloseHook, nullptr,
                                        GetCurrentThreadId());
         return 0;
 
     case DVPLUGINMSG_LOADW:
-        if (!v->factory) return FALSE; // no Direct2D: let Opus use its own viewer
+        if (!v->factory) { // no Direct2D: let Opus use its own viewer
+            v->presenting = false;
+            return FALSE;
+        }
         return Load(hwnd, v, reinterpret_cast<const wchar_t*>(lp));
 
     case kStep: {
         v->pending = false;
         const int steps = v->queued, jump = v->jump;
         v->queued = v->jump = 0;
-        if (Loading(v) || AnyTurn() || (!v->session && !v->media)) return 0;
+        if (Busy(v) || (!v->session && !v->media)) return 0;
         try {
             if (jump) {
                 Jump(hwnd, v, jump);
@@ -5591,7 +5493,6 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             v->retired.clear();
             v->retiredMedia.clear();
             Pool().WaitIdle();
-            Cache().Flush();
         }
         return TRUE;
 
@@ -5733,6 +5634,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             Render(hwnd, v);
         } catch (...) {
             v->rendering = false;
+            Presented(hwnd, v); // no paint will follow
         }
         EndPaint(hwnd, &ps);
         return 0;
@@ -5747,7 +5649,6 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         Clear(hwnd, v);
         v->retired.clear(); // waits for the threads before the DLL can unload
         v->retiredMedia.clear();
-        if (--g_viewers == 0) Cache().Flush();
         v->main.Reset();
         v->factory.reset();
         return 0;
