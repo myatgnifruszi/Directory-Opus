@@ -3624,7 +3624,10 @@ struct Viewer {
     size_t page = 0; // page of the file, or entry of the ZIP
     size_t sub = 0; // page of the PDF inside a ZIP
     bool pending = false; // a step is posted but not yet handled
-    bool presented = false; // the file (or its error message) has reached the screen
+    bool presented = true; // false while a load or page step is not yet on screen
+    ULONGLONG deadline = 0; // the gate gives up on an unpresented step after this
+    HWND hwnd = nullptr; // own window
+    Viewer* next = nullptr; // next viewer on this thread
     std::wstring message;
     int wheel = 0;
     bool counter = false; // the page index or media bar is up
@@ -4313,7 +4316,7 @@ static void Render(HWND hwnd, Viewer* v)
         }
     }
     v->rendering = false;
-    if (onScreen) {
+    if (onScreen && !v->presented) { // only the frame that completes a transition
         v->presented = true;
         ReleaseTurn(hwnd); // last: v is not used after this
     }
@@ -4448,6 +4451,7 @@ struct InputGate {
     int turning = 0; // direction of that request: -1, +1, or 0 for none
     DWORD limit = kTurnTimeoutMs; // how long 'turning' may stay set after turnStart
     bool flushing = false; // FlushStepKeys is removing messages
+    Viewer* viewers = nullptr; // every viewer window of this thread
 };
 static thread_local InputGate t_gate;
 
@@ -4469,10 +4473,40 @@ static bool IsStepKey(WPARAM key)
 
 static bool AnyTurn() { return Turning(-1) || Turning(1); }
 
+static bool IsNavKey(WPARAM key)
+{
+    return IsStepKey(key) || key == VK_HOME || key == VK_END;
+}
+
+static bool IsTextField(HWND hwnd)
+{
+    wchar_t cls[64] = {};
+    GetClassNameW(hwnd, cls, 64);
+    return SameName(cls, L"Edit");
+}
+
+// False if no WM_PAINT can be expected, so waiting for one would be pointless.
+static bool CanPresent(HWND hwnd)
+{
+    RECT rc = {};
+    return IsWindowVisible(hwnd) && !IsIconic(GetAncestor(hwnd, GA_ROOT)) &&
+           GetClientRect(hwnd, &rc) && !IsRectEmpty(&rc);
+}
+
+// True while a neighbor request or any viewer's load or page step is unfinished.
+static bool NavigationLocked()
+{
+    if (AnyTurn()) return true;
+    const ULONGLONG now = GetTickCount64();
+    for (const Viewer* v = t_gate.viewers; v; v = v->next)
+        if (!v->presented && now < v->deadline && CanPresent(v->hwnd)) return true;
+    return false;
+}
+
 // True if an auto-repeat must be ignored.
 static bool StaleRepeat(WPARAM key)
 {
-    return AnyTurn() || !(GetAsyncKeyState((int)key) & 0x8000);
+    return NavigationLocked() || !(GetAsyncKeyState((int)key) & 0x8000);
 }
 
 static void ResetGate()
@@ -4487,7 +4521,7 @@ static bool IsKeyPress(UINT message)
            message == WM_SYSKEYDOWN || message == WM_SYSKEYUP;
 }
 
-// Discards step keys that piled up while the thread was busy decoding.
+// Discards navigation input that piled up while the thread was busy decoding.
 static void FlushStepKeys()
 {
     if (t_gate.flushing) return;
@@ -4495,22 +4529,55 @@ static void FlushStepKeys()
     MSG msg;
     // Stops at any other keyboard message, which keeps its place in the queue.
     while (PeekMessageW(&msg, nullptr, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE) &&
-           IsKeyPress(msg.message) && IsStepKey(msg.wParam)) {
+           IsKeyPress(msg.message) && IsNavKey(msg.wParam) && !IsTextField(msg.hwnd)) {
         const bool up = msg.message == WM_KEYUP || msg.message == WM_SYSKEYUP;
         if (up && msg.wParam == t_gate.heldKey) t_gate.heldKey = 0;
         MSG removed;
         if (!PeekMessageW(&removed, nullptr, msg.message, msg.message, PM_REMOVE)) break;
     }
+    MSG wheel;
+    while (PeekMessageW(&wheel, nullptr, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE)) {
+        if (wheel.message == WM_QUIT) { // retrieved despite the filter; put it back
+            PostQuitMessage((int)wheel.wParam);
+            break;
+        }
+    }
+    for (Viewer* v = t_gate.viewers; v; v = v->next) v->wheel = 0;
     t_gate.flushing = false;
 }
 
-// The requested file is on screen: accept the next step.
+// The requested content is resolved: accept the next step.
 static void ReleaseTurn(HWND hwnd)
 {
-    if (!t_gate.turning) return;
     t_gate.turning = 0;
     KillTimer(hwnd, kTurnTimer);
     FlushStepKeys();
+}
+
+// Starts, or restarts, the time limit of an unpresented step.
+static void ArmWatchdog(HWND hwnd, Viewer* v)
+{
+    v->deadline = GetTickCount64() + kPresentTimeoutMs;
+    SetTimer(hwnd, kTurnTimer, kPresentTimeoutMs, nullptr);
+}
+
+// Closes the gate until the new content, or its error message, is on screen.
+static void LockGate(HWND hwnd, Viewer* v)
+{
+    v->presented = false;
+    v->wheel = 0;
+    t_gate.turning = 0; // a neighbor request has been answered
+    ArmWatchdog(hwnd, v);
+}
+
+static void UnlinkViewer(Viewer* v)
+{
+    for (Viewer** p = &t_gate.viewers; *p; p = &(*p)->next) {
+        if (*p == v) {
+            *p = v->next;
+            break;
+        }
+    }
 }
 
 // ================================================================ Pages
@@ -4620,9 +4687,9 @@ static void ShowFailure(HWND hwnd, Viewer* v)
                       std::to_wstring((v->inner ? v->sub : v->page) + 1) + L")";
     EndZoom(hwnd, v);
     ClipFrame(hwnd, v);
-    v->presented = true; // a broken file must never block stepping away
     RedrawNow(hwnd);
-    ReleaseTurn(hwnd);
+    v->presented = true; // a broken file must never block stepping away
+    ReleaseTurn(hwnd); // last: v is not used after this
 }
 
 static void Retire(Viewer* v, std::shared_ptr<Session> s)
@@ -4736,11 +4803,13 @@ static void ShowPage(HWND hwnd, Viewer* v, long long page, long long sub)
         if (!v->inner) return;
         const size_t next = (size_t)std::clamp(want, 0LL, (long long)doc->pages - 1);
         if (next == v->sub) return;
+        LockGate(hwnd, v);
         v->sub = next;
         v->shown.reset(); // free the old page before decoding the new one
         if (auto picture = doc->LoadPage(v->sub)) Display(hwnd, v, std::move(picture));
         else ShowFailure(hwnd, v);
     } else {
+        LockGate(hwnd, v);
         v->page = (size_t)page;
         v->shown.reset();
         ShowEntry(hwnd, v, sub);
@@ -4759,7 +4828,7 @@ static void StepPage(HWND hwnd, Viewer* v, int direction, bool jump = false)
 // Steps now. Extra taps are ignored while a step is in flight.
 static void QueueSteps(HWND hwnd, Viewer* v, int dir)
 {
-    if (!v->pending && !AnyTurn()) StepPage(hwnd, v, dir < 0 ? -1 : 1);
+    if (!v->pending && !NavigationLocked()) StepPage(hwnd, v, dir < 0 ? -1 : 1);
 }
 
 // ================================================================ Input
@@ -4808,6 +4877,10 @@ static bool ScrollPanel(HWND hwnd, Viewer* v, WPARAM wp)
 // Notches that arrive while a step is in flight collapse into one following step.
 static bool HandleWheel(HWND hwnd, Viewer* v, WPARAM wp)
 {
+    if (NavigationLocked()) { // discard, including wheel messages sent by Opus
+        v->wheel = 0;
+        return true;
+    }
     if (v->session || v->media) ShowPanel(hwnd, v);
     if (ScrollPanel(hwnd, v, wp)) return true;
     const int delta = GET_WHEEL_DELTA_WPARAM(wp);
@@ -4815,7 +4888,7 @@ static bool HandleWheel(HWND hwnd, Viewer* v, WPARAM wp)
         v->media->SeekBy(delta > 0 ? -kSeekStep : kSeekStep);
         return true;
     }
-    if (!v->session && !v->media && !AnyTurn()) return false;
+    if (!v->session && !v->media) return false;
     v->wheel += delta;
     const int notches = v->wheel / WHEEL_DELTA;
     v->wheel %= WHEEL_DELTA;
@@ -4857,6 +4930,7 @@ static bool HandleMediaKey(HWND hwnd, Viewer* v, WPARAM key)
 // False leaves the key (Space included) to Opus / QuickShow.
 static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags)
 {
+    if (IsNavKey(key) && NavigationLocked()) return true;
     if (HandleMediaKey(hwnd, v, key)) return true;
     if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0) return false;
     // Swallowed even with no file open, so Opus cannot act on a stale repeat.
@@ -4864,9 +4938,8 @@ static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags)
     const bool repeat = (flags & (1L << 30)) != 0;
     if (step && repeat && (key != t_gate.heldKey || v->pending || StaleRepeat(key)))
         return true;
-    const bool fresh = step && !repeat;
-    if (fresh) t_gate.heldKey = key;
-    if (!v->session && !v->media && !(fresh && AnyTurn())) return false;
+    if (step && !repeat) t_gate.heldKey = key;
+    if (!v->session && !v->media) return false;
 
     if (key == VK_ESCAPE) {
         if (!v->zooming) return false; // let Opus close the viewer as usual
@@ -4900,7 +4973,7 @@ static HWND ViewerFor(HWND target)
     wchar_t cls[64] = {};
     GetClassNameW(target, cls, 64);
     if (lstrcmpW(cls, kClass) == 0) return target;
-    if (SameName(cls, L"Edit")) return nullptr;
+    if (IsTextField(target)) return nullptr;
 
     HWND root = GetAncestor(target, GA_ROOT);
     GetClassNameW(root, cls, 64);
@@ -4912,22 +4985,27 @@ static HWND ViewerFor(HWND target)
 static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
 {
     MSG* m = reinterpret_cast<MSG*>(lp);
-    if (code == HC_ACTION && wp == PM_REMOVE && t_gate.flushing &&
-        IsKeyPress(m->message) && IsStepKey(m->wParam)) {
+    if (code != HC_ACTION || wp != PM_REMOVE)
+        return CallNextHookEx(nullptr, code, wp, lp);
+
+    const bool down = m->message == WM_KEYDOWN || m->message == WM_SYSKEYDOWN;
+    const bool wheel = m->message == WM_MOUSEWHEEL;
+    const bool nav = IsKeyPress(m->message) && IsNavKey(m->wParam);
+
+    if (t_gate.flushing && (wheel || nav)) {
         m->message = WM_NULL; // being discarded by FlushStepKeys
-    } else if (code == HC_ACTION && wp == PM_REMOVE &&
-        (m->message == WM_KEYUP || m->message == WM_SYSKEYUP)) {
+    } else if (m->message == WM_KEYUP || m->message == WM_SYSKEYUP) {
         if (IsStepKey(m->wParam) && m->wParam == t_gate.heldKey) t_gate.heldKey = 0;
-    } else if (code == HC_ACTION && wp == PM_REMOVE && m->message == WM_KEYDOWN) {
+    } else if ((wheel || (down && nav)) && !IsTextField(m->hwnd) && NavigationLocked()) {
+        m->message = WM_NULL; // the current step is not on screen yet
+    } else if (m->message == WM_KEYDOWN) {
         const HWND viewer = ViewerFor(m->hwnd);
         if (Viewer* v = ViewerData(viewer)) {
             if (m->wParam != VK_SPACE && HandleKey(viewer, v, m->wParam, m->lParam))
                 m->message = WM_NULL; // consumed
-        } else if (IsStepKey(m->wParam) &&
-                   (AnyTurn() ||
-                    ((m->lParam & (1L << 30)) && StaleRepeat(m->wParam)))) {
-            // heldKey is not required here: the file list keeps its own key repeat.
-            m->message = WM_NULL; // duplicate tap or stale repeat during a transition
+        } else if (IsStepKey(m->wParam) && (m->lParam & (1L << 30)) &&
+                   StaleRepeat(m->wParam)) {
+            m->message = WM_NULL; // stale repeat in the file list
         }
     }
     return CallNextHookEx(nullptr, code, wp, lp);
@@ -4962,7 +5040,9 @@ static void Unload(HWND hwnd, Viewer* v)
 static void Clear(HWND hwnd, Viewer* v)
 {
     KillTimer(hwnd, kCounterTimer);
+    KillTimer(hwnd, kTurnTimer);
     Unload(hwnd, v);
+    v->presented = true; // empty: nothing to wait for
     ResetGate(); // also covers WM_DESTROY, which calls Clear
     v->shown.reset();
     SetRectEmpty(&v->view);
@@ -4983,22 +5063,16 @@ static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
     // keys typed meanwhile. Otherwise Render() does that when it draws the file.
     struct Finished {
         HWND hwnd;
-        const Viewer* v;
+        Viewer* v;
         ~Finished()
         {
-            if (v->presented) {
-                t_gate.turning = 0;
-                KillTimer(hwnd, kTurnTimer);
-                FlushStepKeys();
-            } else if (t_gate.turning) {
-                t_gate.turnStart = GetTickCount();
-                t_gate.limit = kPresentTimeoutMs;
-                SetTimer(hwnd, kTurnTimer, kPresentTimeoutMs, nullptr);
-            }
+            if (v->presented) ReleaseTurn(hwnd);
+            else ArmWatchdog(hwnd, v); // media: the limit counts from here
         }
     } finished{ hwnd, v };
 
     Unload(hwnd, v);
+    LockGate(hwnd, v);
     Reap(v);
     auto fail = [&]() -> BOOL {
         Clear(hwnd, v);
@@ -5007,15 +5081,16 @@ static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
     };
     if (!path) return fail();
     try {
-        FillScreen(hwnd, v); // first, so everything is sized for the full screen
         // Free the old pixels before decoding. The screen keeps the last presented frame.
+        // Done first, so that no paint can count the old picture as the new one.
         v->shown.reset();
+        FillScreen(hwnd, v); // before decoding, so everything is sized for the screen
         if (IsMedia(path)) {
             auto media = std::make_shared<Media>();
             if (!GetFfmpeg().ok || !media->Start(hwnd, path)) return fail();
             v->media = media;
             SetRectEmpty(&v->view);
-            Redraw(hwnd); // the first frame arrives as kMediaFrame
+            RedrawNow(hwnd); // the first frame arrives as kMediaFrame
             return TRUE;
         }
         auto session = std::make_shared<Session>();
@@ -5093,7 +5168,8 @@ static void OnMediaFrame(HWND hwnd, Viewer* v)
         v->uiDirty = true;
         repaint = true;
     }
-    if (repaint && !v->zooming) Repaint(hwnd); // UpdateZoom repaints while zoomed
+    if (!v->presented && v->shown) RedrawNow(hwnd); // last: opens the gate
+    else if (repaint && !v->zooming) Repaint(hwnd); // UpdateZoom repaints while zoomed
 }
 
 static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -5112,6 +5188,9 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     switch (msg) {
     case WM_CREATE:
+        v->hwnd = hwnd;
+        v->next = t_gate.viewers;
+        t_gate.viewers = v;
         GetCursorPos(&v->last);
         v->factory = CreateD2dFactory();
         v->keys = SetWindowsHookExW(WH_GETMESSAGE, KeyHook, nullptr, GetCurrentThreadId());
@@ -5125,7 +5204,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case kStep: {
         v->pending = false;
-        if (!v->session && !v->media) return 0;
+        if ((!v->session && !v->media) || NavigationLocked()) return 0;
         const int dir = lp < 0 ? -1 : 1;
         const size_t count = v->session ? v->session->pages : 1;
         long long page = (long long)v->page, sub = (long long)v->sub;
@@ -5158,9 +5237,9 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (!v->session) return 0;
         ShowCounter(hwnd, v); // first, so the new page is painted with its index
         try { ShowPage(hwnd, v, page, sub); } catch (...) { ShowFailure(hwnd, v); }
-        Redraw(hwnd); // the inner page count may be new
+        RedrawNow(hwnd); // the inner page count may be new
         ShowCounter(hwnd, v); // the idle time starts once the page is on screen
-        FlushStepKeys(); // last: v is not used after this
+        if (v->presented) FlushStepKeys(); // last: v is not used after this
         return 0;
     }
 
@@ -5345,6 +5424,15 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         } else if (wp == kTurnTimer) {
             KillTimer(hwnd, kTurnTimer);
             t_gate.turning = 0; // nothing was loaded
+            if (!v->presented) {
+                const ULONGLONG now = GetTickCount64();
+                if (now < v->deadline) { // fired early
+                    SetTimer(hwnd, kTurnTimer, (UINT)(v->deadline - now), nullptr);
+                } else {
+                    v->presented = true;
+                    FlushStepKeys();
+                }
+            }
         }
         return 0;
 
@@ -5371,6 +5459,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_DESTROY:
+        UnlinkViewer(v);
         if (v->keys) UnhookWindowsHookEx(v->keys);
         if (v->closing) UnhookWindowsHookEx(v->closing);
         v->keys = v->closing = nullptr;
