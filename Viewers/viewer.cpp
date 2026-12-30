@@ -3728,6 +3728,8 @@ struct Viewer {
     bool pending = false; // a step is posted but not yet handled
     bool arrived = false; // 'shown' is the requested picture, not the previous one
     bool presenting = false; // shut from BeginView until the view (or failure) is up
+    bool failed = false; // the current view is an error message
+    bool fitPending = false; // kFit is posted but not yet handled
     HWND self = nullptr;
     Viewer* nextViewer = nullptr; // the next viewer window on this thread
     std::wstring message;
@@ -4386,7 +4388,7 @@ static void Render(HWND hwnd, Viewer* v)
     const bool picture = v->shown && !IsRectEmpty(&v->view);
     if (!picture && v->message.empty()) return; // nothing to draw: never clear to black
     v->rendering = true;
-    bool changed = false, retry = false;
+    bool changed = false;
     D2dSurface& s = v->main;
     if (s.Prepare(v->factory.get(), hwnd, changed)) {
         if (changed) v->uiDirty = true;
@@ -4408,17 +4410,18 @@ static void Render(HWND hwnd, Viewer* v)
         }
         if (!zooming && s.ui && !v->boxes.empty()) s.DrawUi();
         if (!s.End()) {
-            v->uiDirty = true;
-            // A lost target queues another paint: release on that one.
-            retry = GetUpdateRect(hwnd, nullptr, FALSE) != FALSE;
+            v->uiDirty = true; // a lost target queues another paint
         } else if (!v->zooming && v->unclipped) { // the fitted picture is up again
             v->unclipped = false;
             ClipFrame(hwnd, v);
         }
     }
     v->rendering = false;
+    // A queued fit or repaint means this is not the final frame.
+    if (v->fitPending || GetUpdateRect(hwnd, nullptr, FALSE)) return;
     const bool loading = v->job || (v->media && !v->arrived);
-    if (!retry && !loading && (v->arrived ? picture : !v->message.empty()))
+    const bool complete = v->failed ? !v->message.empty() : v->arrived && picture;
+    if (!loading && complete)
         Presented(hwnd, v); // last: v is not used after this
 }
 
@@ -4575,6 +4578,15 @@ static bool IsStepKey(WPARAM key)
     return IsBackKey(key) || key == VK_RIGHT || key == VK_DOWN || key == VK_NEXT;
 }
 
+// Every key that can move the file list selection.
+static bool IsNavKey(WPARAM key)
+{
+    return IsStepKey(key) || key == VK_HOME || key == VK_END;
+}
+
+// WM_CHAR codes that can move it: Backspace and type-ahead. Space is left alone.
+static bool IsNavChar(WPARAM ch) { return ch == VK_BACK || ch > L' '; }
+
 // Also true while any view on this thread is still loading or unpainted.
 static bool AnyTurn() { return t_gate.loading || Turning(-1) || Turning(1); }
 
@@ -4617,14 +4629,20 @@ static void FlushStepKeys()
     std::vector<MSG> keep; // other keys, posted again in their original order
     bool quit = false;
     int quitCode = 0;
-    const UINT kinds[] = { WM_KEYDOWN, WM_SYSKEYDOWN, WM_MOUSEWHEEL, WM_MOUSEHWHEEL };
+    // WM_CHAR first: queued characters are older than any queued key press.
+    const UINT kinds[] = { WM_CHAR, WM_KEYDOWN, WM_SYSKEYDOWN,
+                           WM_MOUSEWHEEL, WM_MOUSEHWHEEL };
     for (const UINT kind : kinds) {
         while (!quit && PeekMessageW(&msg, nullptr, kind, kind, PM_REMOVE)) {
             if (msg.message == WM_QUIT) { // returned despite any filter
                 quit = true;
                 quitCode = (int)msg.wParam;
-            } else if ((kind == WM_KEYDOWN || kind == WM_SYSKEYDOWN) &&
-                       (!IsStepKey(msg.wParam) || InTextBox(msg.hwnd))) {
+                continue;
+            }
+            if (kind == WM_MOUSEWHEEL || kind == WM_MOUSEHWHEEL) continue;
+            const bool navigation =
+                kind == WM_CHAR ? IsNavChar(msg.wParam) : IsNavKey(msg.wParam);
+            if (!navigation || InTextBox(msg.hwnd)) {
                 msg.message = kind;
                 keep.push_back(msg);
             }
@@ -4650,6 +4668,7 @@ static void BeginView(HWND hwnd, Viewer* v)
 {
     if (!Turning(t_gate.turning)) t_gate.turning = 0; // never revive an expired turn
     v->presenting = true;
+    v->failed = false;
     v->wheel = 0;
     t_gate.loading = true;
     t_gate.owner = hwnd;
@@ -4711,6 +4730,12 @@ static void ShowPanel(HWND hwnd, Viewer* v)
     ShowCounter(hwnd, v);
 }
 
+// The view is not final until the posted kFit has been handled.
+static void PostFit(HWND hwnd, Viewer* v)
+{
+    if (!v->fitPending) v->fitPending = PostMessageW(hwnd, kFit, 0, 0) != FALSE;
+}
+
 // Tells Opus the image size changed, so it can resize the viewer window.
 static void NotifySize(HWND hwnd, Viewer* v)
 {
@@ -4722,14 +4747,17 @@ static void NotifySize(HWND hwnd, Viewer* v)
     nm.hdr.code = static_cast<UINT>(DVPN_SIZECHANGE);
     nm.szSize = ReportSize(hwnd, v->size);
     SendMessageW(GetParent(hwnd), WM_NOTIFY, nm.hdr.idFrom, reinterpret_cast<LPARAM>(&nm));
-    PostMessageW(hwnd, kFit, 0, 0); // after Opus has finished resizing
+    PostFit(hwnd, v); // after Opus has finished resizing
 }
 
 // A hidden or empty window gets no paint, so it must not hold the turn gate.
 static void ReleaseIfUnseen(HWND hwnd, Viewer* v)
 {
+    const bool loading = v->job || (v->media && !v->arrived);
+    if (!v->presenting || loading || !(v->arrived || v->failed)) return;
+    const RECT area = v->failed ? OverlayArea(hwnd, v) : v->view;
     if (!IsWindowVisible(hwnd) || IsIconic(GetAncestor(hwnd, GA_ROOT)) ||
-        IsRectEmpty(&v->view))
+        IsRectEmpty(&area))
         Presented(hwnd, v);
 }
 
@@ -4741,6 +4769,7 @@ static void Display(HWND hwnd, Viewer* v, std::shared_ptr<Picture> picture)
     if (v->shown && v->shown->anim) Pool().Discard(std::move(v->shown));
     v->shown = std::move(picture);
     v->arrived = true;
+    v->failed = false;
     v->size = v->shown->source;
     v->message.clear();
     StartAnimation(hwnd, v);
@@ -4782,8 +4811,9 @@ static void ShowFailure(HWND hwnd, Viewer* v)
                       std::to_wstring((v->inner ? v->sub : v->page) + 1) + L")";
     EndZoom(hwnd, v);
     ClipFrame(hwnd, v);
+    v->failed = true;
     RedrawNow(hwnd);
-    if (ViewerData(hwnd) == v) Presented(hwnd, v); // if no paint could happen
+    if (ViewerData(hwnd) == v) ReleaseIfUnseen(hwnd, v); // if no paint could happen
 }
 
 static void Retire(Viewer* v, std::shared_ptr<Session> s)
@@ -5261,17 +5291,20 @@ static void FilterInput(MSG* m)
     const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
     const bool up = message == WM_KEYUP || message == WM_SYSKEYUP;
     const bool step = (down || up) && IsStepKey(m->wParam);
+    const bool nav = (down || up) && IsNavKey(m->wParam);
+    const bool typed = message == WM_CHAR && IsNavChar(m->wParam);
 
     if (up && step && m->wParam == t_gate.heldKey) t_gate.heldKey = 0;
-    if (!wheel && !down && !step) return;
+    if (!wheel && !down && !nav && !typed) return;
 
     if (t_gate.flushing) { // being discarded by FlushStepKeys
-        if (wheel || (down && step && !InTextBox(m->hwnd))) m->message = WM_NULL;
+        if (wheel || (((down && nav) || typed) && !InTextBox(m->hwnd)))
+            m->message = WM_NULL;
         return;
     }
 
-    if ((wheel || step) && AnyViewerBusy()) {
-        if (step && InTextBox(m->hwnd)) return; // editing, not navigation
+    if ((wheel || nav || typed) && AnyViewerBusy()) {
+        if ((nav || typed) && InTextBox(m->hwnd)) return; // editing, not navigation
         if (message == WM_MOUSEWHEEL) {
             const HWND panel = PanelUnderCursor();
             if (Viewer* v = ViewerData(panel)) HandleWheel(panel, v, m->wParam);
@@ -5340,6 +5373,7 @@ static void Clear(HWND hwnd, Viewer* v)
     KillTimer(hwnd, kCounterTimer);
     Unload(hwnd, v);
     v->presenting = false;
+    v->failed = false;
     AbandonTurn(hwnd); // also covers WM_DESTROY, which calls Clear
     v->shown.reset();
     SetRectEmpty(&v->view);
@@ -5356,15 +5390,16 @@ static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
     // True if this file was reached by going past the previous or next end.
     const bool turned = t_gate.turning != 0 && Turning(t_gate.turning);
 
-    Unload(hwnd, v);
-    Reap(v);
     if (turned) { // Opus answered
         t_gate.loading = true;
         KillTimer(hwnd, kTurnTimer);
     } else {
         t_gate.turning = 0;
     }
-    BeginView(hwnd, v); // only presentation opens the gate
+    v->arrived = false; // the old picture no longer counts
+    BeginView(hwnd, v); // lock first; only presentation opens the gate
+    Unload(hwnd, v);
+    Reap(v);
     auto fail = [&]() -> BOOL {
         Clear(hwnd, v);
         FlushStepKeys();
@@ -5508,6 +5543,11 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case kFit:
         FillScreen(hwnd, v);
         ClipFrame(hwnd, v);
+        v->fitPending = false;
+        if (v->presenting) {
+            RedrawNow(hwnd); // Render releases the gate after this paint
+            if (ViewerData(hwnd) == v) ReleaseIfUnseen(hwnd, v);
+        }
         return 0;
 
     case kDecoded:
@@ -5700,7 +5740,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case DVPLUGINMSG_REDRAW:
     case WM_SIZE:
         Relayout(hwnd, v);
-        if (!v->fitting) PostMessageW(hwnd, kFit, 0, 0); // after Opus has laid out
+        if (!v->fitting) PostFit(hwnd, v); // after Opus has laid out
         return 0;
 
     case WM_ERASEBKGND:
