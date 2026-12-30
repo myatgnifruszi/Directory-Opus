@@ -57,8 +57,6 @@ static const int kSnapDivisor = 100; // gaps up to 1/100 of the screen are close
 static const double kSeekStep = 5.0; // seconds
 static const DWORD kTurnTimeoutMs = 1000; // longest wait for Opus to load the next file
 static const DWORD kPresentTimeoutMs = 10000; // longest wait for a loaded file to appear
-static const size_t kProbePdfBytes = 64u * 1024 * 1024; // largest PDF extracted to identify
-static const size_t kProbeBytes = 64u * 1024; // first read when probing a file
 static const size_t kMaxPacketBytes = 128u * 1024 * 1024; // demuxed data waiting to decode
 static const long long kLastPage = LLONG_MAX; // clamped to the last page
 static const SIZE kAudioSize = { 480, 160 }; // picture size for audio without cover art
@@ -239,17 +237,6 @@ static Bytes ReadAll(const SourcePtr& source)
     auto data = std::make_shared<std::vector<BYTE>>((size_t)size);
     if (!source->ReadExact(0, data->data(), data->size())) return nullptr;
     return data;
-}
-
-// Reads up to 'limit' bytes from the start of a file.
-// Returns the total file size, or 0 on failure.
-static long long ReadStart(const wchar_t* path, std::vector<BYTE>& data, size_t limit)
-{
-    const SourcePtr source = OpenFileSource(path);
-    const unsigned long long size = source ? source->Size() : 0;
-    if (!size) return 0;
-    data.resize((size_t)std::min<unsigned long long>(size, limit));
-    return source->ReadExact(0, data.data(), data.size()) ? (long long)size : 0;
 }
 
 // ================================================================ Libraries
@@ -526,7 +513,7 @@ struct Codecs {
     int (*jxlOutSize)(const void*, const JxlFormat*, size_t*);
     int (*jxlSetOut)(void*, const JxlFormat*, void*, size_t);
 
-    Codecs()
+    void LoadJpeg()
     {
         const HMODULE jpeg = Registry().Module(Lib::TurboJpeg);
         Bind(jpeg, tjInit, "tjInitDecompress");
@@ -535,6 +522,10 @@ struct Codecs {
         Bind(jpeg, tjErrorCode, "tjGetErrorCode");
         Bind(jpeg, tjDestroy, "tjDestroy");
 
+    }
+
+    void LoadJxl()
+    {
         const HMODULE jxl = Registry().Module(Lib::Jxl);
         Bind(jxl, jxlCreate, "JxlDecoderCreate");
         Bind(jxl, jxlDestroy, "JxlDecoderDestroy");
@@ -556,9 +547,23 @@ struct Codecs {
     }
 };
 
-static const Codecs& GetCodecs()
+static const Codecs& JpegCodecs()
 {
-    static Codecs codecs;
+    static const Codecs codecs = [] {
+        Codecs c{};
+        c.LoadJpeg();
+        return c;
+    }();
+    return codecs;
+}
+
+static const Codecs& JxlCodecs()
+{
+    static const Codecs codecs = [] {
+        Codecs c{};
+        c.LoadJxl();
+        return c;
+    }();
     return codecs;
 }
 
@@ -802,7 +807,7 @@ struct PdfDocument {
 static uint32_t Le16(const BYTE* p) { return p[0] | (p[1] << 8); }
 static uint32_t Le24(const BYTE* p) { return Le16(p) | (p[2] << 16); }
 static uint32_t Le32(const BYTE* p) { return Le24(p) | ((uint32_t)p[3] << 24); }
-static uint32_t Be32(const BYTE* p)
+[[maybe_unused]] static uint32_t Be32(const BYTE* p)
 {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | (p[2] << 8) | p[3];
 }
@@ -2279,7 +2284,7 @@ using JxlPtr = std::unique_ptr<void, void (*)(void*)>;
 // Returns a decompressor that has read the JPEG header, or null.
 static JpegPtr ReadJpegHeader(const std::vector<BYTE>& data, int& w, int& h, int& space)
 {
-    const Codecs& c = GetCodecs();
+    const Codecs& c = JpegCodecs();
     JpegPtr tj(nullptr, c.tjDestroy);
     if (!c.tjInit || !c.tjHeader || !c.tjDestroy) return tj;
     tj.reset(c.tjInit());
@@ -2293,7 +2298,7 @@ static JpegPtr ReadJpegHeader(const std::vector<BYTE>& data, int& w, int& h, int
 // Decodes at full native resolution; scaling is left to the GPU.
 static bool DecodeJpeg(const std::vector<BYTE>& data, Image& img, SIZE screen, SIZE& source)
 {
-    const Codecs& c = GetCodecs();
+    const Codecs& c = JpegCodecs();
     if (!c.tjDecode) return false;
     int w = 0, h = 0, space = 0;
     const JpegPtr tj = ReadJpegHeader(data, w, h, space);
@@ -2345,7 +2350,7 @@ static bool DecodeGifOrWebp(const Bytes& data, Picture& pic, const StopFlag& sto
 // Subscribes to events and hands the whole file to a JPEG XL decoder.
 static bool FeedJxl(void* dec, const std::vector<BYTE>& data, int events)
 {
-    const Codecs& c = GetCodecs();
+    const Codecs& c = JxlCodecs();
     if (c.jxlSubscribe(dec, events) != 0 ||
         c.jxlSetInput(dec, data.data(), data.size()) != 0)
         return false;
@@ -2355,7 +2360,7 @@ static bool FeedJxl(void* dec, const std::vector<BYTE>& data, int events)
 
 static bool DecodeJxl(const std::vector<BYTE>& data, Image& img)
 {
-    const Codecs& c = GetCodecs();
+    const Codecs& c = JxlCodecs();
     if (!c.JxlReady() || !c.jxlOutSize || !c.jxlSetOut) return false;
 
     // No parallel runner: jxl.dll decodes on the calling thread.
@@ -2785,98 +2790,6 @@ static HANDLE ExtractToTemp(const wchar_t* zip, UINT32 index, const StopFlag& st
     return INVALID_HANDLE_VALUE;
 }
 
-// ================================================================ Dimension probe
-
-static bool ProbeJxl(const std::vector<BYTE>& data, long long& w, long long& h)
-{
-    const Codecs& c = GetCodecs();
-    if (!c.JxlReady()) return false;
-    const JxlPtr dec(c.jxlCreate(nullptr), c.jxlDestroy);
-    JxlInfo info = {};
-    if (!dec || !FeedJxl(dec.get(), data, 0x40) || c.jxlProcess(dec.get()) != 0x40 ||
-        c.jxlGetInfo(dec.get(), &info) != 0)
-        return false;
-    w = info.xsize;
-    h = info.ysize;
-    return true;
-}
-
-// Reads the image size from encoded data, which may be only the start of a file.
-static bool ProbeData(const std::vector<BYTE>& data, SIZE& size)
-{
-    if (data.size() < 12) return false;
-    const BYTE* d = data.data();
-    long long w = 0, h = 0; // stay zero, and are rejected, if nothing matches
-    if (d[0] == 0xFF && d[1] == 0xD8) {
-        int width = 0, height = 0, space = 0;
-        if (ReadJpegHeader(data, width, height, space)) {
-            w = width;
-            h = height;
-        }
-    } else if (data.size() >= 24 && memcmp(d, "\x89PNG", 4) == 0) {
-        w = Be32(d + 16);
-        h = Be32(d + 20);
-    } else if (memcmp(d, "GIF8", 4) == 0) {
-        w = Le16(d + 6);
-        h = Le16(d + 8);
-    } else if (data.size() >= 26 && memcmp(d, "8BPS", 4) == 0) {
-        h = Be32(d + 14);
-        w = Be32(d + 18);
-    } else if (data.size() >= 30 && memcmp(d, "RIFF", 4) == 0 &&
-               memcmp(d + 8, "WEBP", 4) == 0) {
-        if (memcmp(d + 12, "VP8X", 4) == 0) {
-            w = Le24(d + 24) + 1;
-            h = Le24(d + 27) + 1;
-        } else if (memcmp(d + 12, "VP8 ", 4) == 0) {
-            w = Le16(d + 26) & 0x3FFF;
-            h = Le16(d + 28) & 0x3FFF;
-        } else if (memcmp(d + 12, "VP8L", 4) == 0 && d[20] == 0x2F) {
-            const uint32_t bits = Le32(d + 21);
-            w = (bits & 0x3FFF) + 1;
-            h = ((bits >> 14) & 0x3FFF) + 1;
-        }
-    } else if (IsJxlData(d)) {
-        ProbeJxl(data, w, h);
-    }
-
-    if (w <= 0 || h <= 0) return false;
-    size = { (LONG)w, (LONG)h };
-    return true;
-}
-
-// Size of the first sorted entry in an archive.
-static bool ProbeDimensions(Archive& archive, SIZE screen, SIZE& size)
-{
-    if (!archive.handler || archive.pages.empty()) return false;
-    const Entry& first = archive.pages[0];
-    if (IsMedia(first.name.c_str())) return false; // would need a full extraction
-    const bool pdf = IsPdf(first.name.c_str());
-    // A PDF has to be extracted completely, so large ones are not identified.
-    if (pdf && first.size > kProbePdfBytes) return false;
-
-    auto data = std::make_shared<std::vector<BYTE>>();
-    // Images need the header only.
-    ExtractEntry(archive, first, pdf ? kProbePdfBytes : kProbeBytes, *data);
-    if (!pdf) return ProbeData(*data, size);
-
-    PdfDocument document;
-    if (!document.OpenMemory(data)) return false;
-    size = document.PageSize(0, screen, false);
-    return size.cx > 0;
-}
-
-// Size of a standalone image. Usually only the start of the file is needed.
-static bool ProbeFile(const wchar_t* path, SIZE& size)
-{
-    std::vector<BYTE> data;
-    const long long total = ReadStart(path, data, kProbeBytes);
-    if (total <= 0) return false;
-    if (ProbeData(data, size)) return true;
-    // Large metadata blocks can push the dimensions past the first read.
-    return total > (long long)data.size() &&
-           ReadStart(path, data, SIZE_MAX) > 0 && ProbeData(data, size);
-}
-
 // ================================================================ Sessions
 
 // One open file (a ZIP archive, a PDF, a PSD or a standalone image), or one PDF or
@@ -3270,16 +3183,10 @@ struct Media {
         format->pb = io;
         format->interrupt_callback.callback = Interrupt;
         format->interrupt_callback.opaque = this;
-        format->flags |= AVFMT_FLAG_NOBUFFER;
         if (f.avformat_open_input(&format, "", nullptr, nullptr) < 0) return false;
         format->probesize = 32 * 1024;
         format->max_analyze_duration = 0; // FFmpeg's default; probesize is the limit
         if (f.avformat_find_stream_info(format, nullptr) < 0) return false;
-        // NOBUFFER discards what the analysis read, so go back to the beginning.
-        const int64_t begin =
-            format->start_time != AV_NOPTS_VALUE ? format->start_time : 0;
-        if (f.av_seek_frame(format, -1, begin, AVSEEK_FLAG_BACKWARD) < 0)
-            f.av_seek_frame(format, -1, 0, AVSEEK_FLAG_BYTE);
 
         vi = f.av_find_best_stream(format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
         ai = f.av_find_best_stream(format, AVMEDIA_TYPE_AUDIO, -1, vi, nullptr, 0);
@@ -3316,26 +3223,36 @@ struct Media {
         return nullptr;
     }
 
+    // Publishes the first video frame without waiting for the audio device.
+    void ShowFirstFrame()
+    {
+        const Ffmpeg& f = GetFfmpeg();
+        while (!stop) {
+            const int result = Receive(vdec, vq);
+            if (result < 0) {
+                vEof = true;
+                return;
+            }
+            if (result == 1) {
+                if (FrameTime(work, vi, 0) < -0.01) {
+                    f.av_frame_unref(work);
+                    continue;
+                }
+                f.av_frame_move_ref(last, work);
+                Present();
+                showNext = false;
+                return;
+            }
+            if (queuedBytes >= kMaxPacketBytes || !ReadPacket()) return;
+        }
+    }
+
     bool Prepare()
     {
         const Ffmpeg& f = GetFfmpeg();
         if (!OpenContainer()) return false;
         vdec = OpenDecoder(vi);
         adec = OpenDecoder(ai);
-        if (adec) {
-            WAVEFORMATEX wave = {};
-            wave.wFormatTag = WAVE_FORMAT_PCM;
-            wave.nChannels = 2;
-            wave.nSamplesPerSec = kRate;
-            wave.wBitsPerSample = 16;
-            wave.nBlockAlign = 4;
-            wave.nAvgBytesPerSec = kRate * 4;
-            if (waveOutOpen(&out, WAVE_MAPPER, &wave, (DWORD_PTR)wake, 0,
-                            CALLBACK_EVENT) != MMSYSERR_NOERROR) {
-                out = nullptr;
-                f.avcodec_free_context(&adec); // no device: play silently
-            }
-        }
         if (!vdec && !adec) return false;
         work = f.av_frame_alloc();
         pending = f.av_frame_alloc();
@@ -3361,6 +3278,28 @@ struct Media {
             vEof = true;
         }
         if (!vdec || (still && !haveArt)) Placeholder();
+        else if (!still) ShowFirstFrame();
+
+        if (adec && !stop) {
+            WAVEFORMATEX wave = {};
+            wave.wFormatTag = WAVE_FORMAT_PCM;
+            wave.nChannels = 2;
+            wave.nSamplesPerSec = kRate;
+            wave.wBitsPerSample = 16;
+            wave.nBlockAlign = 4;
+            wave.nAvgBytesPerSec = kRate * 4;
+            if (waveOutOpen(&out, WAVE_MAPPER, &wave, (DWORD_PTR)wake, 0,
+                            CALLBACK_EVENT) != MMSYSERR_NOERROR) {
+                out = nullptr;
+                f.avcodec_free_context(&adec); // no device: play silently
+                for (AVPacket* packet : aq) {
+                    queuedBytes -= packet->size;
+                    f.av_packet_free(&packet);
+                }
+                aq.clear();
+            }
+        }
+        if (!vdec && !adec) return false;
         wallStart = Now();
         return true;
     }
@@ -3858,7 +3797,7 @@ struct Viewer {
     HWND root = nullptr;
     LONG_PTR style = 0, exStyle = 0;
     WINDOWPLACEMENT placement = {};
-    bool fitting = false;
+    bool fitting = false, fitQueued = false;
 
     uint32_t played = 0; // completed animation loops
     ULONGLONG due = 0; // when the current frame should end
@@ -4012,6 +3951,15 @@ static void Cover(HWND window, HWND order, RECT target, UINT flags)
 {
     AdjustWindowRectEx(&target, (DWORD)GetWindowLongPtrW(window, GWL_STYLE), FALSE,
                        (DWORD)GetWindowLongPtrW(window, GWL_EXSTYLE));
+    RECT now = {};
+    GetWindowRect(window, &now);
+    MapWindowPoints(nullptr, GetAncestor(window, GA_PARENT),
+                    reinterpret_cast<POINT*>(&now), 2);
+    const bool onTop = order == HWND_TOPMOST
+        ? (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) &&
+          GetForegroundWindow() == window
+        : !GetWindow(window, GW_HWNDPREV);
+    if (!(flags & SWP_FRAMECHANGED) && onTop && EqualRect(&now, &target)) return;
     SetWindowPos(window, order, target.left, target.top, Width(target), Height(target),
                  flags | SWP_NOACTIVATE);
 }
@@ -4024,9 +3972,9 @@ static void FillScreen(HWND hwnd, Viewer* v)
     if (!root || IsIconic(root) || v->fitting) return;
     v->fitting = true;
 
-    DwmSet(root, kDwmNoTransitions, TRUE);
     const LONG_PTR style = GetWindowLongPtrW(root, GWL_STYLE);
     if (!v->root) {
+        DwmSet(root, kDwmNoTransitions, TRUE);
         v->root = root;
         v->style = style;
         v->exStyle = GetWindowLongPtrW(root, GWL_EXSTYLE);
@@ -4839,6 +4787,12 @@ static void ShowPanel(HWND hwnd, Viewer* v)
     ShowCounter(hwnd, v);
 }
 
+// At most one fit request waits in the queue.
+static void QueueFit(HWND hwnd, Viewer* v)
+{
+    if (!v->fitQueued) v->fitQueued = PostMessageW(hwnd, kFit, 0, 0) != FALSE;
+}
+
 // Tells Opus the image size changed, so it can resize the viewer window.
 static void NotifySize(HWND hwnd, Viewer* v)
 {
@@ -4850,7 +4804,7 @@ static void NotifySize(HWND hwnd, Viewer* v)
     nm.hdr.code = static_cast<UINT>(DVPN_SIZECHANGE);
     nm.szSize = ReportSize(hwnd, v->size);
     SendMessageW(GetParent(hwnd), WM_NOTIFY, nm.hdr.idFrom, reinterpret_cast<LPARAM>(&nm));
-    PostMessageW(hwnd, kFit, 0, 0); // after Opus has finished resizing
+    QueueFit(hwnd, v); // after Opus has finished resizing
 }
 
 // Paints the picture before returning.
@@ -5304,7 +5258,7 @@ static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
             if (!GetFfmpeg().ok || !media->Start(hwnd, path)) return fail();
             v->media = media;
             SetRectEmpty(&v->view);
-            RedrawNow(hwnd); // the first frame arrives as kMediaFrame
+            Redraw(hwnd); // the first frame arrives as kMediaFrame
             return TRUE;
         }
         auto session = std::make_shared<Session>();
@@ -5359,7 +5313,7 @@ static void OnMediaFrame(HWND hwnd, Viewer* v)
         ShowFailure(hwnd, v);
         return;
     }
-    bool repaint = false;
+    bool repaint = false, started = false;
     std::shared_ptr<Picture> picture = v->media->Take();
     if (picture && picture != v->shown) {
         const bool first = !v->shown;
@@ -5379,17 +5333,18 @@ static void OnMediaFrame(HWND hwnd, Viewer* v)
             }
         }
         UpdateZoom(hwnd, v, ClientCursor(hwnd), true);
-        if (first) {
-            ShowCounter(hwnd, v); // the idle time starts with the picture
-        }
+        started = first;
         repaint = true;
     }
     if (BarChanged(v, status)) {
         v->uiDirty = true;
         repaint = true;
     }
-    if (!v->presented && v->shown) RedrawNow(hwnd); // last: opens the gate
+    const uint32_t mine = v->generation;
+    if ((started || !v->presented) && v->shown) RedrawNow(hwnd); // opens the gate
     else if (repaint && !v->zooming) Repaint(hwnd); // UpdateZoom repaints while zoomed
+    // The bar is painted after the picture; its idle time starts here.
+    if (started && StillCurrent(hwnd, v, mine)) ShowCounter(hwnd, v);
 }
 
 static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -5459,13 +5414,13 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         ShowCounter(hwnd, v); // first, so the new page is painted with its index
         try { ShowPage(hwnd, v, page, sub); } catch (...) { ShowFailure(hwnd, v); }
         if (ViewerData(hwnd) != v) return 0;
-        RedrawNow(hwnd); // the inner page count may be new
         ShowCounter(hwnd, v); // the idle time starts once the page is on screen
         if (v->presented) FlushStepKeys(); // last: v is not used after this
         return 0;
     }
 
     case kFit:
+        v->fitQueued = false;
         FillScreen(hwnd, v);
         ClipFrame(hwnd, v);
         return 0;
@@ -5663,7 +5618,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case DVPLUGINMSG_REDRAW:
     case WM_SIZE:
         Relayout(hwnd, v);
-        if (!v->fitting) PostMessageW(hwnd, kFit, 0, 0); // after Opus has laid out
+        if (!v->fitting) QueueFit(hwnd, v); // after Opus has laid out
         return 0;
 
     case WM_ERASEBKGND:
@@ -5735,36 +5690,23 @@ PLUGIN_EXPORT BOOL DVP_IdentifyW(LPVIEWERPLUGININFOW info)
     return TRUE;
 }
 
-PLUGIN_EXPORT BOOL DVP_IdentifyFileW(HWND hwnd, LPWSTR name, LPVIEWERPLUGINFILEINFOW info,
-                                     HANDLE)
+PLUGIN_EXPORT BOOL DVP_IdentifyFileW(HWND, LPWSTR name, LPVIEWERPLUGINFILEINFOW info,
+                                     HANDLE abort)
 {
     if (!name || !info) return FALSE;
-    SIZE size = {};
+    if (abort && WaitForSingleObject(abort, 0) == WAIT_OBJECT_0) return FALSE;
     try {
-        if (IsMedia(name)) {
-            // Not opened here: OnMediaFrame reports the size with the first frame.
-            if (!GetFfmpeg().ok) return FALSE;
-            info->dwFlags |= DVPFIF_CanReturnViewer;
-            info->wMajorType = DVPMajorType_Image;
-            info->wMinorType = 0;
-            info->szImageSize = {};
-            info->iNumBits = 0;
-            return TRUE;
-        } else if (IsZip(name)) {
+        if (IsZip(name)) { // listed only, to reject archives with nothing to show
             Archive archive;
             if (!archive.Open(name)) return FALSE;
-            if (!ProbeDimensions(archive, ScreenSize(hwnd), size)) size = {};
         } else if (IsPdf(name)) {
-            PdfDocument pdf;
-            if (!pdf.Open(name)) return FALSE;
-            size = pdf.PageSize(0, ScreenSize(hwnd), false);
+            if (!GetPdfium().ok) return FALSE;
         } else if (IsPsd(name)) {
-            std::vector<BYTE> header;
-            const long long total = ReadStart(name, header, 64);
-            if (!GetPsd().ok || total <= 0 || !ProbeData(header, size))
-                return FALSE;
-        } else if (!IsSupportedImage(name) || !ProbeFile(name, size)) {
-            return FALSE; // Opus can still try its own viewer
+            if (!GetPsd().ok) return FALSE;
+        } else if (IsMedia(name)) {
+            if (!GetFfmpeg().ok) return FALSE;
+        } else if (!IsSupportedImage(name)) {
+            return FALSE;
         }
     } catch (...) {
         return FALSE;
@@ -5772,8 +5714,8 @@ PLUGIN_EXPORT BOOL DVP_IdentifyFileW(HWND hwnd, LPWSTR name, LPVIEWERPLUGINFILEI
     info->dwFlags |= DVPFIF_CanReturnViewer;
     info->wMajorType = DVPMajorType_Image;
     info->wMinorType = 0;
-    info->szImageSize = size;
-    info->iNumBits = size.cx ? 24 : 0;
+    info->szImageSize = {}; // known after loading
+    info->iNumBits = 0;
     return TRUE;
 }
 
