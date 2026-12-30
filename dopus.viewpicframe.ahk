@@ -13,9 +13,14 @@ global Wanted := StrSplit("xmp:Advisory,dc:Creator,iptcExt:CreatorIdentifier,ipt
     . ",dc:Description,dc:Identifier,dc:Language,dc:Source,dc:Subject,dc:Title,dc:Type", ",")
 global Cache := {}, Shown := "", Callback, HookPid := 0, Tb
 global hBox, hDC, Theme, LineH, EtProc := 0, EtIn := 0, EtOut := 0
+global Held := 0                                   ; viewer hwnd while LButton is held on it
 
 Init()
 return
+
+; "~" passes the click through natively, "*" also matches with Ctrl/Shift/Alt/Win
+~*LButton::Press()
+~*LButton Up::Release()
 
 Init() {
     Gui, Xmp:New, +HwndhBox +AlwaysOnTop -Caption +ToolWindow -DPIScale +E0x08080020
@@ -41,6 +46,34 @@ Init() {
         Mark(list%A_Index%, 1)
     KeepOnTop()
     Sync()
+}
+
+Press() {
+    Critical
+    MouseGetPos,,, win                             ; the click-through overlay is normally skipped
+    if (win = hBox)
+        win := WinActive(Viewer)
+    if !(win && WinExist(Viewer " ahk_id " win))
+        return
+    Held := win                                    ; set first so every restack sees it
+    Place(win, -1), Place(hBox, win)
+    SetTimer, CheckRelease, 30
+}
+
+Release() {
+    Critical
+    if (!Held)
+        return
+    vw := Held, Held := 0
+    SetTimer, CheckRelease, Off
+    if (DllCall("IsWindow", "ptr", vw) && !DllCall("IsIconic", "ptr", vw))
+        Place(vw, -1), Place(hBox, -1)
+}
+
+; Safety net for a lost button-up (UAC prompt, lock screen, elevated window, closed viewer)
+CheckRelease() {
+    if (!(DllCall("GetAsyncKeyState", "int", 1, "short") & 0x8000) || !DllCall("IsWindow", "ptr", Held))
+        Release()
 }
 
 Hook(min, max, pid := 0) {
@@ -71,16 +104,22 @@ Place(hwnd, after) {
 
 KeepOnTop() {
     static busy := false
-    vw := WinExist(Viewer)
+    vw := Held ? Held : WinExist(Viewer)
     if (busy || !vw || DllCall("IsIconic", "ptr", vw))
         return
     busy := true
     WinGet, ex, ExStyle, ahk_id %vw%
-    if (!(ex & 8) || Covered(vw))
-        Place(vw, -1), Place(hBox, -1), Place(vw, hBox)
+    if (!(ex & 8) || Covered(vw)) {
+        Place(vw, -1)
+        if (Held)
+            Place(hBox, vw)                        ; overlay directly below the viewer
+        else
+            Place(hBox, -1), Place(vw, hBox)       ; overlay directly above the viewer
+    }
     busy := false
 }
 
+; True if another app overlaps the viewer, or the overlay is on the wrong side of it
 Covered(vw) {
     DllCall("GetWindowThreadProcessId", "ptr", vw, "uint*", vpid)
     VarSetCapacity(a, 16), VarSetCapacity(b, 16), VarSetCapacity(c, 16)
@@ -98,7 +137,8 @@ Covered(vw) {
         if (!cloaked && DllCall("IntersectRect", "ptr", &c, "ptr", &a, "ptr", &b))
             return true
     }
-    return !boxAbove && DllCall("IsWindowVisible", "ptr", hBox)
+    wrongSide := (boxAbove = (Held != 0))
+    return wrongSide && DllCall("IsWindowVisible", "ptr", hBox)
 }
 
 Hide() {
@@ -317,7 +357,8 @@ Draw(fields) {
     VarSetCapacity(size, 8, 0), NumPut(BoxW, size, 0, "int"), NumPut(height, size, 4, "int")
     DllCall("UpdateLayeredWindow", "ptr", hBox, "ptr", 0, "ptr", &pos, "ptr", &size
         , "ptr", hDC, "ptr", &pos, "uint", 0, "uint*", 0x01FF0000, "uint", 2)
-    DllCall("SetWindowPos", "ptr", hBox, "ptr", -1, "int", 0, "int", 0, "int", 0, "int", 0, "uint", 0x53)
+    ; show below the held viewer, otherwise at the top of the topmost band
+    DllCall("SetWindowPos", "ptr", hBox, "ptr", Held ? Held : -1, "int", 0, "int", 0, "int", 0, "int", 0, "uint", 0x53)
     DllCall("SelectObject", "ptr", hDC, "ptr", old, "ptr")
     DllCall("DeleteObject", "ptr", hbm)
 }
