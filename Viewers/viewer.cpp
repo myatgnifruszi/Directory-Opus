@@ -3734,6 +3734,7 @@ struct Viewer {
     uint32_t generation = NextToken(); // changes with the content
     int asked = 0; // direction of an unanswered next/previous file request
     DWORD stepDone = 0; // input stamped earlier than this is stale
+    bool flushing = false; // FinishStep is removing queued keys; KeyHook stays out
     std::wstring message;
     int wheel = 0;
     bool counter = false; // the page index or media bar is up
@@ -4808,9 +4809,29 @@ static void StepPage(HWND hwnd, Viewer* v, int direction, bool jump = false)
 }
 
 // True for input that arrived while a step or load was still in progress.
-static bool StaleInput(const Viewer* v)
+// Audio and video are still loading until their first picture is on screen.
+static bool StaleInput(const Viewer* v, DWORD time)
 {
-    return v->pending || (LONG)((DWORD)GetMessageTime() - v->stepDone) < 0;
+    return v->pending || (v->media && !v->shown) || (LONG)(time - v->stepDone) < 0;
+}
+static bool StaleInput(const Viewer* v) { return StaleInput(v, (DWORD)GetMessageTime()); }
+
+// -1 or 1 for the keys that step through pages and files, otherwise 0.
+static int NavigationDirection(WPARAM key)
+{
+    switch (key) {
+    case VK_LEFT: case VK_UP: case VK_PRIOR: case VK_BACK: return -1;
+    case VK_RIGHT: case VK_DOWN: case VK_NEXT: return 1;
+    }
+    return 0;
+}
+
+// True if a navigation key press must be swallowed: it is stale, or it is an
+// auto-repeat of a key that has already been released.
+static bool DiscardNavigation(const Viewer* v, WPARAM key, LPARAM flags, DWORD time)
+{
+    const bool repeat = (flags & (1L << 30)) != 0;
+    return StaleInput(v, time) || (repeat && GetAsyncKeyState((int)key) >= 0);
 }
 
 // ================================================================ Input
@@ -4906,7 +4927,7 @@ static bool HandleMediaKey(HWND hwnd, Viewer* v, WPARAM key)
 }
 
 // False leaves the key (Space included) to Opus / QuickShow.
-static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags)
+static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags, DWORD time)
 {
     if (HandleMediaKey(hwnd, v, key)) return true;
     if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0) return false;
@@ -4916,15 +4937,13 @@ static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags)
         return true;
     }
 
-    int dir = 0;
-    switch (key) {
-    case VK_LEFT: case VK_UP: case VK_PRIOR: case VK_BACK: dir = -1; break;
-    case VK_RIGHT: case VK_DOWN: case VK_NEXT: dir = 1; break;
-    }
+    const int dir = NavigationDirection(key);
     if (dir) {
+        // Checked first: between files nothing is open, and Opus must not get these.
+        if (DiscardNavigation(v, key, flags, time)) return true;
         if (!v->session && !v->media) return false;
         const bool repeat = (flags & (1L << 30)) != 0;
-        if (!StaleInput(v) && !(repeat && v->asked == dir)) StepPage(hwnd, v, dir);
+        if (!(repeat && v->asked == dir)) StepPage(hwnd, v, dir);
         return true;
     }
     if (!v->session || (key != VK_HOME && key != VK_END)) return false;
@@ -4962,15 +4981,40 @@ static HWND ViewerFor(HWND target)
     return FindWindowExW(root, nullptr, kClass, nullptr);
 }
 
-// Intercepts media shortcuts (P, L, M, -, =, Ctrl+Arrows) before Opus eats them.
+// Call once a page or file is on screen. Drops the navigation keys queued meanwhile.
+static void FinishStep(HWND hwnd, Viewer* v)
+{
+    v->stepDone = GetTickCount();
+    if (v->flushing) return;
+    v->flushing = true;
+    MSG m;
+    while (PeekMessageW(&m, nullptr, WM_KEYDOWN, WM_KEYDOWN, PM_NOREMOVE | PM_QS_INPUT)) {
+        if (ViewerData(hwnd) != v) return; // peeking can deliver sent messages
+        if (!NavigationDirection(m.wParam) || ViewerFor(m.hwnd) != hwnd ||
+            (LONG)(m.time - v->stepDone) > 0 ||
+            GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0)
+            break;
+        if (!PeekMessageW(&m, nullptr, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE | PM_QS_INPUT))
+            break;
+    }
+    if (ViewerData(hwnd) == v) v->flushing = false;
+}
+
+// Swallows stale navigation keys, and intercepts media shortcuts (P, L, M, -, =,
+// Ctrl+Arrows) before Opus eats them.
 static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
 {
     MSG* m = reinterpret_cast<MSG*>(lp);
     if (code == HC_ACTION && wp == PM_REMOVE && m->message == WM_KEYDOWN &&
         m->wParam != VK_SPACE) {
         const HWND viewer = ViewerFor(m->hwnd);
-        if (Viewer* v = ViewerData(viewer)) {
-            if ((v->media || v->zooming) && HandleKey(viewer, v, m->wParam, m->lParam))
+        Viewer* v = ViewerData(viewer);
+        if (v && !v->flushing) {
+            const bool discard = NavigationDirection(m->wParam) &&
+                GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_MENU) >= 0 &&
+                DiscardNavigation(v, m->wParam, m->lParam, m->time);
+            if (discard || ((v->media || v->zooming) &&
+                            HandleKey(viewer, v, m->wParam, m->lParam, m->time)))
                 m->message = WM_NULL;
         }
     }
@@ -5091,6 +5135,7 @@ static void OnMediaFrame(HWND hwnd, Viewer* v)
     const MediaStatus status = v->media->Status();
     if (status.failed) {
         ShowFailure(hwnd, v);
+        if (ViewerData(hwnd) == v) FinishStep(hwnd, v);
         return;
     }
     bool repaint = false, started = false;
@@ -5124,7 +5169,10 @@ static void OnMediaFrame(HWND hwnd, Viewer* v)
     if (started) RedrawNow(hwnd); // the first frame
     else if (repaint && !v->zooming) Repaint(hwnd); // UpdateZoom repaints while zoomed
     // The bar is painted after the picture; its idle time starts here.
-    if (started && StillCurrent(hwnd, v, mine)) ShowCounter(hwnd, v);
+    if (started && StillCurrent(hwnd, v, mine)) {
+        ShowCounter(hwnd, v);
+        FinishStep(hwnd, v);
+    }
 }
 
 static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -5154,7 +5202,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case DVPLUGINMSG_LOADW: {
         if (!v->factory) return FALSE; // no Direct2D: let Opus use its own viewer
         const BOOL loaded = Load(hwnd, v, reinterpret_cast<const wchar_t*>(lp));
-        if (ViewerData(hwnd) == v) v->stepDone = GetTickCount();
+        if (ViewerData(hwnd) == v) FinishStep(hwnd, v);
         return loaded;
     }
 
@@ -5193,7 +5241,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         try { ShowPage(hwnd, v, page, sub); } catch (...) { ShowFailure(hwnd, v); }
         if (ViewerData(hwnd) != v) return 0;
         ShowCounter(hwnd, v); // the idle time starts once the page is on screen
-        v->stepDone = GetTickCount(); // drop input queued while decoding
+        FinishStep(hwnd, v); // drop input queued while decoding
         return 0;
     }
 
@@ -5245,7 +5293,8 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case DVPLUGINMSG_TRANSLATEACCEL: {
         MSG* m = reinterpret_cast<MSG*>(lp);
         if (!m || m->message != WM_KEYDOWN) return FALSE;
-        return HandleKey(hwnd, v, m->wParam, m->lParam);
+        const DWORD time = m->time ? m->time : (DWORD)GetMessageTime();
+        return HandleKey(hwnd, v, m->wParam, m->lParam, time);
     }
 
     case DVPLUGINMSG_CLEAR:
@@ -5349,7 +5398,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return DLGC_WANTARROWS;
 
     case WM_KEYDOWN:
-        if (HandleKey(hwnd, v, wp, lp)) return 0;
+        if (HandleKey(hwnd, v, wp, lp, (DWORD)GetMessageTime())) return 0;
         break;
 
     case WM_TIMER:
