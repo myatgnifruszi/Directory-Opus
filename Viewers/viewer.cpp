@@ -1137,7 +1137,7 @@ float4 PsImage(Vertex v) : SV_Target
 {
     float2 size = texInfo.zw;
     float2 inverse = 1.0 / size;
-    float2 p = v.texel / texInfo.xy * size - 0.5;
+    float2 p = v.texel * (size / texInfo.xy) - 0.5;
     float2 origin = floor(p);
     float2 f = p - origin;
     float4 wx = CatmullRom(f.x), wy = CatmullRom(f.y);
@@ -1363,7 +1363,7 @@ struct D3dSurface {
 
         const D3dBufferDesc buffer = { sizeof(D3dConstants), 0, 4, 0, 0, 0 };
         const D3dSamplerDesc point =
-            { 0, 3, 3, 3, 0.0f, 1, 1, { 0, 0, 0, 0 }, 0.0f, 1000.0f };
+            { 0x15, 3, 3, 3, 0.0f, 1, 1, { 0, 0, 0, 0 }, 0.0f, 1000.0f };
         const D3dRasterizerDesc scissor =
             { 3, 1, FALSE, 0, 0.0f, 0.0f, TRUE, TRUE, FALSE, FALSE };
         D3dBlendDesc premultiplied = {};
@@ -1537,8 +1537,9 @@ struct D3dSurface {
 
         // Source pixels per screen pixel decide which mip level the 16 taps read.
         const float ratio = std::max(1.0f / sx, 1.0f / sy);
-        const int mip = ratio > 1.0f
-            ? std::clamp((int)floorf(log2f(ratio) + 0.25f), 0, frame.levels - 1) : 0;
+        const float mipFloat = ratio > 1.5f
+            ? std::clamp(log2f(ratio) - 0.5f, 0.0f, (float)(frame.levels - 1)) : 0.0f;
+        const int mip = (int)floorf(mipFloat);
 
         ComCall<void>(context.get(), kCtxPsShader, imageShader.get(), (void*)nullptr, 0u);
         ComCall<void>(context.get(), kCtxBlendState, (void*)nullptr,
@@ -1559,7 +1560,7 @@ struct D3dSurface {
                 (LONG)std::min((float)size.cy, ceilf(b - 0.5f)) };
             if (clip.left >= clip.right || clip.top >= clip.bottom) continue; // off screen
 
-            if (mip && t.staleMips) {
+            if (mipFloat > 0.0f && t.staleMips) {
                 ComCall<void>(context.get(), kCtxGenerateMips, t.view.get());
                 t.staleMips = false;
             }
@@ -1572,7 +1573,7 @@ struct D3dSurface {
                 { (float)size.cx, (float)size.cy, (float)(rotation / 90), 0 },
                 { (float)tw, (float)th, (float)std::max(1, tw >> mip),
                   (float)std::max(1, th >> mip) },
-                { (float)mip, 0, 0, 0 } };
+                { mipFloat, 0, 0, 0 } };
             Quad(values, clip, t.view.get());
         }
     }
