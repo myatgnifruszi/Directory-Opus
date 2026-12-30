@@ -3730,6 +3730,7 @@ struct Viewer {
     bool presenting = false; // shut from BeginView until the view (or failure) is up
     bool failed = false; // the current view is an error message
     bool fitPending = false; // kFit is posted but not yet handled
+    int resizing = 0; // inside DVPN_SIZECHANGE; a paint now is not final
     HWND self = nullptr;
     Viewer* nextViewer = nullptr; // the next viewer window on this thread
     std::wstring message;
@@ -4417,8 +4418,8 @@ static void Render(HWND hwnd, Viewer* v)
         }
     }
     v->rendering = false;
-    // A queued fit or repaint means this is not the final frame.
-    if (v->fitPending || GetUpdateRect(hwnd, nullptr, FALSE)) return;
+    // A resize in progress, a queued fit or a repaint means this is not the final frame.
+    if (v->resizing || v->fitPending || GetUpdateRect(hwnd, nullptr, FALSE)) return;
     const bool loading = v->job || (v->media && !v->arrived);
     const bool complete = v->failed ? !v->message.empty() : v->arrived && picture;
     if (!loading && complete)
@@ -4746,7 +4747,9 @@ static void NotifySize(HWND hwnd, Viewer* v)
     nm.hdr.idFrom = static_cast<UINT_PTR>(GetDlgCtrlID(hwnd));
     nm.hdr.code = static_cast<UINT>(DVPN_SIZECHANGE);
     nm.szSize = ReportSize(hwnd, v->size);
+    ++v->resizing; // Opus may paint this window before the fit is posted
     SendMessageW(GetParent(hwnd), WM_NOTIFY, nm.hdr.idFrom, reinterpret_cast<LPARAM>(&nm));
+    --v->resizing;
     PostFit(hwnd, v); // after Opus has finished resizing
 }
 
@@ -5284,6 +5287,28 @@ static HWND PanelUnderCursor()
     return nullptr;
 }
 
+// True for file list input that a visible Lister viewer pane must take over, so
+// that the gate is already shut when Opus moves the selection.
+static bool ListerStep(HWND viewer, const MSG* m)
+{
+    if (!IsWindowVisible(viewer) || InTextBox(m->hwnd)) return false;
+    wchar_t cls[64] = {};
+    GetClassNameW(GetAncestor(viewer, GA_ROOT), cls, 64);
+    if (!SameName(cls, L"dopus.lister")) return false;
+
+    GUITHREADINFO gui = {};
+    gui.cbSize = sizeof(gui);
+    if (GetGUIThreadInfo(GetCurrentThreadId(), &gui) &&
+        (gui.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE)))
+        return false;
+    if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_SHIFT) < 0 ||
+        GetKeyState(VK_MENU) < 0)
+        return false; // selection and Opus shortcuts
+
+    if (m->message == WM_MOUSEWHEEL || m->message == WM_MOUSEHWHEEL) return true;
+    return IsStepKey(m->wParam);
+}
+
 static void FilterInput(MSG* m)
 {
     const UINT message = m->message;
@@ -5313,13 +5338,22 @@ static void FilterInput(MSG* m)
         return;
     }
 
-    if (message == WM_MOUSEWHEEL || message == WM_KEYDOWN) {
+    if (wheel || down) {
         const HWND viewer = ViewerFor(m->hwnd);
         Viewer* v = ViewerData(viewer);
-        // An idle pane viewer takes only its own input, not the file list's.
-        if (v && (viewer == m->hwnd || ViewerFrame(viewer))) {
+        // The viewer's own input, or file list steps beside a Lister pane.
+        const bool own = v && (viewer == m->hwnd || ViewerFrame(viewer));
+        const bool take = own
+            ? message == WM_MOUSEWHEEL || message == WM_KEYDOWN ||
+              (message == WM_MOUSEHWHEEL && !ViewerFrame(viewer))
+            : v && ListerStep(viewer, m);
+        if (take) {
             if (wheel) {
-                if (HandleWheel(viewer, v, m->wParam)) m->message = WM_NULL;
+                WPARAM turn = m->wParam;
+                if (message == WM_MOUSEHWHEEL) // right means next
+                    turn = MAKEWPARAM(LOWORD(turn),
+                                      (WORD)(-GET_WHEEL_DELTA_WPARAM(turn)));
+                if (HandleWheel(viewer, v, turn)) m->message = WM_NULL;
             } else if (m->wParam != VK_SPACE &&
                        HandleKey(viewer, v, m->wParam, m->lParam)) {
                 m->message = WM_NULL;
