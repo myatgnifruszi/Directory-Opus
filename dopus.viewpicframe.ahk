@@ -46,6 +46,66 @@ Xmp_Init() {
     Xmp_Sync()
 }
 
+; The active viewer, otherwise one that is still on screen
+Xmp_Current() {
+    if (hwnd := WinActive(Xmp_Viewer))
+        return hwnd
+    if (Xmp_InSight(Xmp_Tracked) && WinExist(Xmp_Viewer " ahk_id " Xmp_Tracked))
+        return Xmp_Tracked
+    WinGet, list, List, %Xmp_Viewer%
+    Loop, %list%
+        if (Xmp_InSight(list%A_Index%))
+            return list%A_Index%
+    return 0
+}
+
+; True if a visible window above the box overlaps it
+Xmp_IsCovered() {
+    VarSetCapacity(a, 16, 0), VarSetCapacity(b, 16, 0), VarSetCapacity(c, 16, 0)
+    DllCall("GetWindowRect", "ptr", Xmp_hBox, "ptr", &a)
+    h := Xmp_hBox
+    while (h := DllCall("GetWindow", "ptr", h, "uint", 3, "ptr")) {
+        if (!DllCall("IsWindowVisible", "ptr", h) || DllCall("IsIconic", "ptr", h))
+            continue
+        cloaked := 0
+        DllCall("dwmapi\DwmGetWindowAttribute", "ptr", h, "uint", 14, "uint*", cloaked, "uint", 4)
+        DllCall("GetWindowRect", "ptr", h, "ptr", &b)
+        if (!cloaked && DllCall("IntersectRect", "ptr", &c, "ptr", &a, "ptr", &b))
+            return true
+    }
+    return false
+}
+
+Xmp_Raise() {
+    if (Xmp_Shown != "" && !Xmp_Held && Xmp_IsCovered())
+        Xmp_Place(Xmp_hBox, -1)
+}
+
+; Watches window order only while the box is in use
+Xmp_WatchOrder(on) {
+    static hook := 0, callback := 0
+    if (on && !hook) {
+        if (!callback)
+            callback := RegisterCallback("Xmp_OnOrder")
+        hook := DllCall("SetWinEventHook", "uint", 0x8002, "uint", 0x8004, "ptr", 0, "ptr", callback
+            , "uint", 0, "uint", 0, "uint", 2, "ptr")
+    } else if (!on && hook) {
+        DllCall("UnhookWinEvent", "ptr", hook)
+        hook := 0
+    }
+}
+
+Xmp_OnOrder(hook, event, hwnd, idObject, idChild, thread, time) {
+    Critical
+    if (event = 0x8003 || hwnd = Xmp_hBox)
+        return
+    if (event = 0x8002 && (idObject & 0xFFFFFFFF))
+        return
+    root := DllCall("GetAncestor", "ptr", hwnd, "uint", 2, "ptr")
+    if (root = hwnd || root = Xmp_Tracked || hwnd = DllCall("GetDesktopWindow", "ptr"))
+        Xmp_Raise()
+}
+
 Xmp_ListenClicks(on) {
     static state := false
     if (on = state)
@@ -81,10 +141,10 @@ Xmp_OnInput(wParam, lParam) {
     }
     if (buttons & (swapped ? 0x8 : 0x2)) {
         Xmp_Held := false
-        if (Xmp_Shown != "" && Xmp_InSight(WinActive(Xmp_Viewer))) {
+        if (Xmp_Shown != "" && Xmp_InSight(Xmp_Current())) {
             DllCall("ShowWindow", "ptr", Xmp_hBox, "int", 8)
-            Xmp_Place(Xmp_hBox, -1)
             Xmp_KeepOnTop()
+            Xmp_Raise()
         }
     }
 }
@@ -156,8 +216,10 @@ Xmp_OnEvent(hook, event, hwnd, idObject, idChild, thread, time) {
 Xmp_Moved(hwnd) {
     if (DllCall("IsWindow", "ptr", hwnd))
         Xmp_Mark(hwnd, 1)
-    if (Xmp_InSight(WinActive(Xmp_Viewer)) != Xmp_Seen)
+    if (Xmp_InSight(Xmp_Current()) != Xmp_Seen)
         Xmp_Sync()
+    else
+        Xmp_Raise()
 }
 
 Xmp_OnDisplayChange() {
@@ -205,6 +267,7 @@ Xmp_Covered(vw) {
 }
 
 Xmp_Hide() {
+    Xmp_WatchOrder(false)
     DllCall("ShowWindow", "ptr", Xmp_hBox, "int", 0)
     Xmp_Shown := ""
 }
@@ -222,11 +285,12 @@ Xmp_Sync() {
         stale := Xmp_Refresh()
     } Until !(stale || again)
     Xmp_KeepOnTop()
+    Xmp_Raise()
     busy := false
 }
 
 Xmp_Refresh() {
-    hwnd := WinActive(Xmp_Viewer)
+    hwnd := Xmp_Current()
     Xmp_ListenClicks(hwnd != 0)
     if (hwnd) {
         Xmp_Tracked := hwnd
@@ -243,20 +307,21 @@ Xmp_Refresh() {
     id := path "|" modified
     if (hwnd "|" id = Xmp_Shown)
         return
-    Xmp_Hide()
+    ; The old box stays on screen while the new file is read
     if !(fields := Xmp_Cache[id]) {
         if !(fields := Xmp_Read(path))
-            return
+            return Xmp_Hide()
         if (Xmp_Cache.Count() >= 500)
             Xmp_Cache := {}
         Xmp_Cache[id] := fields
     }
-    if (WinActive(Xmp_Viewer) != hwnd || !Xmp_InSight(hwnd) || Xmp_ViewerFile(hwnd) != path)
+    if (Xmp_Current() != hwnd || !Xmp_InSight(hwnd) || Xmp_ViewerFile(hwnd) != path)
         return true
-    if (fields.Length()) {
-        Xmp_Shown := hwnd "|" id
-        Xmp_Draw(fields)
-    }
+    if (!fields.Length())
+        return Xmp_Hide()
+    Xmp_Shown := hwnd "|" id
+    Xmp_Draw(fields)    ; replaces the old content in place
+    Xmp_WatchOrder(true)
 }
 
 Xmp_ViewerFile(hwnd) {
@@ -361,6 +426,7 @@ Xmp_EtStop() {
 
 Xmp_Cleanup() {
     Xmp_ListenClicks(false)
+    Xmp_WatchOrder(false)
     WinGet, list, List, %Xmp_Viewer%
     Loop, %list% {
         Xmp_Mark(list%A_Index%, 0)
