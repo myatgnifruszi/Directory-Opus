@@ -4942,6 +4942,7 @@ static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags, DWORD time
         // Checked first: between files nothing is open, and Opus must not get these.
         if (DiscardNavigation(v, key, flags, time)) return true;
         if (!v->session && !v->media) return false;
+        ShowCounter(hwnd, v);
         const bool repeat = (flags & (1L << 30)) != 0;
         if (!(repeat && v->asked == dir)) StepPage(hwnd, v, dir);
         return true;
@@ -4949,6 +4950,7 @@ static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags, DWORD time
     if (!v->session || (key != VK_HOME && key != VK_END)) return false;
 
     // Jumps stay inside the current archive or PDF.
+    ShowCounter(hwnd, v);
     const bool home = key == VK_HOME;
     bool there = v->page == (home ? 0 : v->session->pages - 1);
     if (there && v->inner && v->inner->pdf)
@@ -5010,11 +5012,14 @@ static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
         const HWND viewer = ViewerFor(m->hwnd);
         Viewer* v = ViewerData(viewer);
         if (v && !v->flushing) {
-            const bool discard = NavigationDirection(m->wParam) &&
-                GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_MENU) >= 0 &&
+            const int dir = NavigationDirection(m->wParam);
+            const bool noMod = GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_MENU) >= 0;
+            const bool discard = dir && noMod &&
                 DiscardNavigation(v, m->wParam, m->lParam, m->time);
-            if (discard || ((v->media || v->zooming) &&
-                            HandleKey(viewer, v, m->wParam, m->lParam, m->time)))
+            if (discard ||
+                ((dir && noMod) && HandleKey(viewer, v, m->wParam, m->lParam, m->time)) ||
+                ((v->media || v->zooming) &&
+                 HandleKey(viewer, v, m->wParam, m->lParam, m->time)))
                 m->message = WM_NULL;
         }
     }
