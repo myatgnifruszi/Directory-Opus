@@ -3727,7 +3727,9 @@ struct Viewer {
     size_t sub = 0; // page of the PDF inside a ZIP
     bool pending = false; // a step is posted but not yet handled
     bool arrived = false; // 'shown' is the requested picture, not the previous one
-    bool presenting = true; // shut until the requested view (or failure) is up
+    bool presenting = false; // shut from BeginView until the view (or failure) is up
+    HWND self = nullptr;
+    Viewer* nextViewer = nullptr; // the next viewer window on this thread
     std::wstring message;
     int wheel = 0;
     std::shared_ptr<DecodeJob> job; // what the window is waiting for
@@ -4551,6 +4553,7 @@ struct InputGate {
     bool flushing = false; // FlushStepKeys is removing messages
     bool loading = false; // Opus answered: shut until the file is on screen
     HWND owner = nullptr; // the window that will present it
+    Viewer* viewers = nullptr; // every viewer window on this thread
 };
 static thread_local InputGate t_gate;
 
@@ -4610,16 +4613,25 @@ static void FlushStepKeys()
 {
     if (t_gate.flushing) return;
     t_gate.flushing = true;
-    MSG msg, removed;
-    while (PeekMessageW(&msg, nullptr, WM_KEYDOWN, WM_KEYDOWN, PM_NOREMOVE) &&
-           IsStepKey(msg.wParam) && !InTextBox(msg.hwnd)) {
-        if (!PeekMessageW(&removed, msg.hwnd, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE)) break;
+    MSG msg;
+    std::vector<MSG> keep; // other keys, posted again in their original order
+    bool quit = false;
+    int quitCode = 0;
+    const UINT kinds[] = { WM_KEYDOWN, WM_SYSKEYDOWN, WM_MOUSEWHEEL, WM_MOUSEHWHEEL };
+    for (const UINT kind : kinds) {
+        while (!quit && PeekMessageW(&msg, nullptr, kind, kind, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) { // returned despite any filter
+                quit = true;
+                quitCode = (int)msg.wParam;
+            } else if ((kind == WM_KEYDOWN || kind == WM_SYSKEYDOWN) &&
+                       (!IsStepKey(msg.wParam) || InTextBox(msg.hwnd))) {
+                msg.message = kind;
+                keep.push_back(msg);
+            }
+        }
     }
-    while (PeekMessageW(&msg, nullptr, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_NOREMOVE) &&
-           ViewerFor(msg.hwnd)) {
-        if (!PeekMessageW(&removed, msg.hwnd, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE))
-            break;
-    }
+    for (const MSG& k : keep) PostMessageW(k.hwnd, k.message, k.wParam, k.lParam);
+    if (quit) PostQuitMessage(quitCode);
     t_gate.flushing = false;
 }
 
@@ -5183,51 +5195,115 @@ static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags)
 
 // ================================================================ Keyboard hook
 
-// Finds the plugin viewer that a key message belongs to.
+struct ViewerSearch {
+    HWND busy = nullptr, any = nullptr;
+};
+
+static BOOL CALLBACK FindViewer(HWND child, LPARAM param)
+{
+    wchar_t cls[64] = {};
+    GetClassNameW(child, cls, 64);
+    if (lstrcmpW(cls, kClass) != 0 ||
+        GetWindowThreadProcessId(child, nullptr) != GetCurrentThreadId())
+        return TRUE;
+    const Viewer* v = ViewerData(child);
+    if (!v) return TRUE;
+    ViewerSearch& found = *reinterpret_cast<ViewerSearch*>(param);
+    if (!found.any && IsWindowVisible(child)) found.any = child;
+    if (!Busy(v)) return TRUE;
+    found.busy = child;
+    return FALSE;
+}
+
+// Finds the plugin viewer in the window that a message belongs to.
 static HWND ViewerFor(HWND target)
 {
     if (!target) return nullptr;
     wchar_t cls[64] = {};
     GetClassNameW(target, cls, 64);
     if (lstrcmpW(cls, kClass) == 0) return target;
-    if (SameName(cls, L"Edit")) return nullptr;
+    if (InTextBox(target)) return nullptr;
 
-    HWND root = GetAncestor(target, GA_ROOT);
+    const HWND root = GetAncestor(target, GA_ROOT);
     GetClassNameW(root, cls, 64);
-    if (!SameName(cls, L"dopus.viewpicframe")) return nullptr;
-    return FindWindowExW(root, nullptr, kClass, nullptr);
+    if (!SameName(cls, L"dopus.viewpicframe") && !SameName(cls, L"dopus.lister"))
+        return nullptr;
+    ViewerSearch found;
+    EnumChildWindows(root, FindViewer, reinterpret_cast<LPARAM>(&found)); // all levels
+    return found.busy ? found.busy : found.any;
+}
+
+// True while a turn is unanswered or any viewer on this thread is not ready.
+static bool AnyViewerBusy()
+{
+    if (AnyTurn()) return true;
+    for (const Viewer* v = t_gate.viewers; v; v = v->nextViewer)
+        if (Busy(v)) return true;
+    return false;
+}
+
+// The viewer whose layers panel is under the cursor, or null.
+static HWND PanelUnderCursor()
+{
+    for (const Viewer* v = t_gate.viewers; v; v = v->nextViewer) {
+        POINT p;
+        if (v->zooming || !GetCursorPos(&p) || WindowFromPoint(p) != v->self) continue;
+        ScreenToClient(v->self, &p);
+        if (PtInRect(&v->panel, p)) return v->self;
+    }
+    return nullptr;
+}
+
+static void FilterInput(MSG* m)
+{
+    const UINT message = m->message;
+    const bool wheel = message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL;
+    const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+    const bool up = message == WM_KEYUP || message == WM_SYSKEYUP;
+    const bool step = (down || up) && IsStepKey(m->wParam);
+
+    if (up && step && m->wParam == t_gate.heldKey) t_gate.heldKey = 0;
+    if (!wheel && !down && !step) return;
+
+    if (t_gate.flushing) { // being discarded by FlushStepKeys
+        if (wheel || (down && step && !InTextBox(m->hwnd))) m->message = WM_NULL;
+        return;
+    }
+
+    if ((wheel || step) && AnyViewerBusy()) {
+        if (step && InTextBox(m->hwnd)) return; // editing, not navigation
+        if (message == WM_MOUSEWHEEL) {
+            const HWND panel = PanelUnderCursor();
+            if (Viewer* v = ViewerData(panel)) HandleWheel(panel, v, m->wParam);
+        }
+        m->message = WM_NULL; // swallowed, never queued
+        return;
+    }
+
+    if (message == WM_MOUSEWHEEL || message == WM_KEYDOWN) {
+        const HWND viewer = ViewerFor(m->hwnd);
+        Viewer* v = ViewerData(viewer);
+        // An idle pane viewer takes only its own input, not the file list's.
+        if (v && (viewer == m->hwnd || ViewerFrame(viewer))) {
+            if (wheel) {
+                if (HandleWheel(viewer, v, m->wParam)) m->message = WM_NULL;
+            } else if (m->wParam != VK_SPACE &&
+                       HandleKey(viewer, v, m->wParam, m->lParam)) {
+                m->message = WM_NULL;
+            }
+            return;
+        }
+    }
+
+    if (down && step && !InTextBox(m->hwnd) && (m->lParam & (1L << 30)) &&
+        StaleRepeat(m->wParam))
+        m->message = WM_NULL; // the key has already been released
 }
 
 // Sees key presses before Opus turns them into its own shortcuts.
 static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
 {
-    MSG* m = reinterpret_cast<MSG*>(lp);
-    if (code == HC_ACTION && wp == PM_REMOVE && t_gate.flushing &&
-        ((IsKeyPress(m->message) && IsStepKey(m->wParam)) ||
-         (m->message == WM_MOUSEWHEEL && ViewerFor(m->hwnd)))) {
-        m->message = WM_NULL; // being discarded by FlushStepKeys
-    } else if (code == HC_ACTION && wp == PM_REMOVE && m->message == WM_MOUSEWHEEL) {
-        const HWND viewer = ViewerFor(m->hwnd);
-        if (Viewer* v = ViewerData(viewer)) {
-            if (HandleWheel(viewer, v, m->wParam)) m->message = WM_NULL; // consumed
-        } else if (AnyTurn() && m->hwnd && ViewerFrame(m->hwnd)) {
-            m->message = WM_NULL; // the next viewer is not there yet
-        }
-    } else if (code == HC_ACTION && wp == PM_REMOVE &&
-        (m->message == WM_KEYUP || m->message == WM_SYSKEYUP)) {
-        if (IsStepKey(m->wParam) && m->wParam == t_gate.heldKey) t_gate.heldKey = 0;
-    } else if (code == HC_ACTION && wp == PM_REMOVE && m->message == WM_KEYDOWN) {
-        const HWND viewer = ViewerFor(m->hwnd);
-        if (Viewer* v = ViewerData(viewer)) {
-            if (m->wParam != VK_SPACE && HandleKey(viewer, v, m->wParam, m->lParam))
-                m->message = WM_NULL; // consumed
-        } else if (IsStepKey(m->wParam) && !InTextBox(m->hwnd) &&
-                   (AnyTurn() ||
-                    ((m->lParam & (1L << 30)) && StaleRepeat(m->wParam)))) {
-            // heldKey is not required here: the file list keeps its own key repeat.
-            m->message = WM_NULL; // duplicate tap or stale repeat during a transition
-        }
-    }
+    if (code == HC_ACTION && wp == PM_REMOVE) FilterInput(reinterpret_cast<MSG*>(lp));
     return CallNextHookEx(nullptr, code, wp, lp);
 }
 
@@ -5395,6 +5471,9 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     switch (msg) {
     case WM_CREATE:
+        v->self = hwnd;
+        v->nextViewer = t_gate.viewers;
+        t_gate.viewers = v;
         GetCursorPos(&v->last);
         v->factory = CreateD2dFactory();
         v->keys = SetWindowsHookExW(WH_GETMESSAGE, KeyHook, nullptr, GetCurrentThreadId());
@@ -5641,6 +5720,12 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_DESTROY:
+        for (Viewer** link = &t_gate.viewers; *link; link = &(*link)->nextViewer) {
+            if (*link == v) {
+                *link = v->nextViewer;
+                break;
+            }
+        }
         if (v->keys) UnhookWindowsHookEx(v->keys);
         if (v->closing) UnhookWindowsHookEx(v->closing);
         v->keys = v->closing = nullptr;
