@@ -291,15 +291,11 @@ static bool IsMedia(const wchar_t* path)
 
 // ================================================================ Skia (sk4d.dll): decoding only
 
-// Must match sk_isize_t and sk_imageinfo_t in Skia4Delphi.
+// Must match sk_isize_t in Skia4Delphi.
 struct SkiaSize {
     int32_t width, height;
 };
-struct SkiaImageInfo {
-    int32_t width, height;
-    int32_t colorType, alphaType;
-    void* colorSpace;
-};
+// sk_colortype_t BGRA8888 and sk_alphatype_t UNPREMUL.
 static const int32_t kSkiaBgra = 6, kSkiaUnpremul = 3;
 
 typedef std::unique_ptr<void, void (__cdecl*)(void*)> SkiaPtr;
@@ -308,7 +304,8 @@ struct Skia {
     void* (__cdecl* codecOpen)(const void*, size_t);
     void (__cdecl* codecClose)(void*);
     void (__cdecl* codecSize)(const void*, SkiaSize*);
-    bool (__cdecl* codecPixels)(void*, void*, size_t, const SkiaImageInfo*);
+    // codec, pixels, row bytes, color type, alpha type, color space (may be null)
+    bool (__cdecl* codecPixels)(void*, void*, size_t, int32_t, int32_t, void*);
     bool ok = false;
 
     Skia()
@@ -675,19 +672,133 @@ static uint32_t Be32(const BYTE* p)
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | (p[2] << 8) | p[3];
 }
 
-// Decodes the first (or only) image with Skia to BGRA with straight alpha.
-// The size is checked before any pixels are decoded.
-static bool DecodeStill(const BYTE* data, size_t size, Image& img)
+// ---------------------------------------------------------------- WIC fallback
+// Windows' own codecs, used when sk4d.dll is missing or reports failure. No WIC
+// headers or ole32 import needed. Methods are called by COM vtable slot.
+
+struct WicRelease {
+    void operator()(void* object) const
+    {
+        typedef ULONG (__stdcall* Fn)(void*);
+        reinterpret_cast<Fn>((*static_cast<void***>(object))[2])(object);
+    }
+};
+typedef std::unique_ptr<void, WicRelease> WicPtr;
+
+template <class... A>
+static HRESULT WicCall(void* object, int slot, A... args)
+{
+    typedef HRESULT (__stdcall* Fn)(void*, A...);
+    return reinterpret_cast<Fn>((*static_cast<void***>(object))[slot])(object, args...);
+}
+
+struct ComApi {
+    HRESULT (WINAPI* initialize)(void*, DWORD) = nullptr;
+    void (WINAPI* uninitialize)() = nullptr;
+    HRESULT (WINAPI* create)(const GUID*, void*, DWORD, const GUID*, void**) = nullptr;
+
+    ComApi()
+    {
+        HMODULE dll = LoadLibraryExW(L"ole32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        Bind(dll, initialize, "CoInitializeEx");
+        Bind(dll, uninitialize, "CoUninitialize");
+        Bind(dll, create, "CoCreateInstance");
+    }
+    bool Ready() const { return initialize && uninitialize && create; }
+};
+
+// Joins COM on this thread (the animation worker has not) and leaves again.
+struct ComScope {
+    const ComApi& api;
+    const HRESULT result;
+    explicit ComScope(const ComApi& a)
+        : api(a), result(a.initialize(nullptr, 0 /* multithreaded */)) {}
+    ~ComScope() { if (SUCCEEDED(result)) api.uninitialize(); }
+    bool Usable() const { return SUCCEEDED(result) || result == RPC_E_CHANGED_MODE; }
+};
+
+// True if a BGRA buffer of this size can be addressed.
+static bool PixelsFit(long long w, long long h)
+{
+    return w > 0 && h > 0 &&
+           (unsigned long long)w <= (SIZE_MAX / 4) / (unsigned long long)h;
+}
+
+// First frame as BGRA with straight alpha.
+static bool DecodeWic(const BYTE* data, size_t size, Image& img)
+{
+    static const GUID clsidFactory =
+        { 0xcacaf262, 0x9370, 0x4615, { 0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a } };
+    static const GUID iidFactory =
+        { 0xec5ec8a9, 0xc395, 0x4314, { 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70 } };
+    static const GUID bgra =
+        { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0f } };
+
+    if (!data || !size || (unsigned long long)size > 0xFFFFFFFFULL) return false;
+    static const ComApi com;
+    if (!com.Ready()) return false;
+    const ComScope scope(com); // declared first, so it outlives every object below
+    if (!scope.Usable()) return false;
+
+    void* raw = nullptr;
+    if (FAILED(com.create(&clsidFactory, nullptr, 1 /* in-process */,
+                          &iidFactory, &raw)) || !raw)
+        return false;
+    const WicPtr factory(raw);
+
+    raw = nullptr;
+    if (FAILED(WicCall(factory.get(), 14 /* CreateStream */, &raw)) || !raw) return false;
+    const WicPtr stream(raw);
+    if (FAILED(WicCall(stream.get(), 16 /* InitializeFromMemory */,
+                       const_cast<BYTE*>(data), (DWORD)size)))
+        return false;
+
+    raw = nullptr;
+    if (FAILED(WicCall(factory.get(), 4 /* CreateDecoderFromStream */, stream.get(),
+                       static_cast<const GUID*>(nullptr), (DWORD)0, &raw)) || !raw)
+        return false;
+    const WicPtr decoder(raw);
+
+    raw = nullptr;
+    if (FAILED(WicCall(decoder.get(), 13 /* GetFrame */, (UINT)0, &raw)) || !raw)
+        return false;
+    const WicPtr frame(raw);
+
+    raw = nullptr;
+    if (FAILED(WicCall(factory.get(), 10 /* CreateFormatConverter */, &raw)) || !raw)
+        return false;
+    const WicPtr converter(raw);
+    if (FAILED(WicCall(converter.get(), 8 /* Initialize */, frame.get(), &bgra,
+                       (int)0, static_cast<void*>(nullptr), 0.0, (int)0)))
+        return false;
+
+    UINT w = 0, h = 0;
+    if (FAILED(WicCall(converter.get(), 3 /* GetSize */, &w, &h)) || !PixelsFit(w, h) ||
+        (unsigned long long)w * h > 0xFFFFFFFFULL / 4 || !img.Allocate(w, h))
+        return false;
+    return SUCCEEDED(WicCall(converter.get(), 7 /* CopyPixels */,
+                             static_cast<const void*>(nullptr), (UINT)(w * 4),
+                             (UINT)img.pixels.size(), img.pixels.data()));
+}
+
+static bool DecodeSkia(const BYTE* data, size_t size, Image& img)
 {
     const Skia& sk = GetSkia();
-    if (!sk.ok) return false;
+    if (!sk.ok || !data || !size) return false;
     const SkiaPtr codec(sk.codecOpen(data, size), sk.codecClose);
     if (!codec) return false;
     SkiaSize dim = {};
     sk.codecSize(codec.get(), &dim);
-    if (!img.Allocate(dim.width, dim.height)) return false;
-    const SkiaImageInfo info = { dim.width, dim.height, kSkiaBgra, kSkiaUnpremul, nullptr };
-    return sk.codecPixels(codec.get(), img.pixels.data(), (size_t)img.width * 4, &info);
+    if (!PixelsFit(dim.width, dim.height) || !img.Allocate(dim.width, dim.height))
+        return false;
+    return sk.codecPixels(codec.get(), img.pixels.data(), (size_t)img.width * 4,
+                          kSkiaBgra, kSkiaUnpremul, nullptr);
+}
+
+// Decodes the first (or only) image to BGRA with straight alpha: Skia, then WIC.
+static bool DecodeStill(const BYTE* data, size_t size, Image& img)
+{
+    return DecodeSkia(data, size, img) || DecodeWic(data, size, img);
 }
 
 enum Dispose { kKeep, kClear, kRestore }; // what happens to a frame before the next one
