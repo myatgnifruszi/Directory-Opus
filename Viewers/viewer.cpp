@@ -73,8 +73,6 @@ static const UINT_PTR kCounterTimer = 1;
 static const UINT_PTR kAnimTimer = 2;
 static const UINT_PTR kToastTimer = 3;
 static const UINT_PTR kTurnTimer = 4; // Opus loaded nothing (end of the folder)
-static const UINT_PTR kZoomSettleTimer = 5; // the zoomed image has stopped moving
-static const UINT kZoomSettleMs = 0;
 static const UINT_PTR kRevealTimer = 0x444F5649; // set on the Opus frame; unlikely to clash
 static const UINT kRevealMs = 50;
 static const DWORD kDwmNoTransitions = 3; // DWMWA_TRANSITIONS_FORCEDISABLED
@@ -1019,65 +1017,9 @@ struct Picture {
     uint64_t revision = NextRevision();
 };
 
-// ================================================================ Direct2D (System32\d2d1.dll)
-// Declared here, so no Direct2D SDK header is needed. Methods are called through
-// their COM vtable slots, whose order is fixed by the Windows ABI.
-
-struct D2dSizeU { UINT32 width, height; };
-struct D2dRectU { UINT32 left, top, right, bottom; };
-struct D2dRectF { float left, top, right, bottom; };
-struct D2dPoint2F { float x, y; };
-struct D2dColorF { float r, g, b, a; };
-struct D2dMatrix { float m11, m12, m21, m22, dx, dy; };
-struct D2dPixelFormat { UINT32 format, alphaMode; };
-struct D2dTargetProps {
-    UINT32 type;
-    D2dPixelFormat pixelFormat;
-    float dpiX, dpiY;
-    UINT32 usage, minLevel;
-};
-struct D2dHwndProps {
-    HWND hwnd;
-    D2dSizeU pixelSize;
-    UINT32 presentOptions;
-};
-struct D2dBitmapProps {
-    D2dPixelFormat pixelFormat;
-    float dpiX, dpiY;
-};
-
-enum D2dSlot {
-    kComQueryInterface = 0,
-    kComRelease = 2,
-    // ID2D1Factory
-    kFactoryCreateHwndTarget = 14,
-    // ID2D1HwndRenderTarget
-    kTargetCreateBitmap = 4,
-    kTargetDrawBitmap = 26,
-    kTargetSetTransform = 30,
-    kTargetSetAntialiasMode = 32,
-    kTargetPushClip = 45,
-    kTargetPopClip = 46,
-    kTargetClear = 47,
-    kTargetBeginDraw = 48,
-    kTargetEndDraw = 49,
-    kTargetGetMaxBitmapSize = 55,
-    kTargetResize = 58,
-    // ID2D1Bitmap
-    kBitmapCopyFromMemory = 10,
-    // ID2D1DeviceContext
-    kCtxDrawImage = 83
-};
-
-static const UINT32 kDxgiBgra = 87; // DXGI_FORMAT_B8G8R8A8_UNORM
-static const UINT32 kD2dPremultiplied = 1, kD2dIgnoreAlpha = 3;
-static const UINT32 kD2dNearest = 0, kD2dLinear = 1;
-static const int kTileGutter = 64; // neighbor pixels repeated around each tile
-static const UINT32 kD2dHighQualityCubic = 5; // D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
-static const UINT32 kD2dSourceOver = 0; // D2D1_COMPOSITE_MODE_SOURCE_OVER
-static const UINT32 kD2dAliased = 1; // primitive edges only; no seams between tiles
-static const UINT32 kD2dPresentImmediately = 2; // D2D1_PRESENT_OPTIONS_IMMEDIATELY
-static const HRESULT kD2dRecreateTarget = (HRESULT)0x8899000CL;
+// ================================================================ Direct3D 11
+// d3d11.dll and d3dcompiler_47.dll are loaded from System32 at run time; DXGI is
+// reached through the device. Only the ABI structs and vtable slots used are declared.
 
 template <class R, class... A>
 static R ComCall(void* object, int slot, A... args)
@@ -1087,311 +1029,602 @@ static R ComCall(void* object, int slot, A... args)
     return reinterpret_cast<Fn>(table[slot])(object, args...);
 }
 
-struct D2dRelease {
-    void operator()(void* object) const { ComCall<ULONG>(object, kComRelease); }
+struct ComRelease {
+    void operator()(void* object) const { ComCall<ULONG>(object, 2); }
 };
-typedef std::unique_ptr<void, D2dRelease> D2dPtr;
+typedef std::unique_ptr<void, ComRelease> ComPtr;
 
-// A single-threaded factory. Each viewer window owns one, because Opus may run
-// viewer windows on different threads.
-static D2dPtr CreateD2dFactory()
+struct D3dBufferDesc { UINT byteWidth, usage, bindFlags, cpuAccess, miscFlags, stride; };
+struct D3dTextureDesc {
+    UINT width, height, mipLevels, arraySize, format, sampleCount, sampleQuality;
+    UINT usage, bindFlags, cpuAccess, miscFlags;
+};
+struct D3dSamplerDesc {
+    UINT filter, addressU, addressV, addressW;
+    float mipBias;
+    UINT anisotropy, comparison;
+    float border[4];
+    float minLod, maxLod;
+};
+struct D3dRasterizerDesc {
+    UINT fill, cull;
+    BOOL frontCcw;
+    INT depthBias;
+    float depthBiasClamp, slopeBias;
+    BOOL depthClip, scissor, multisample, antialiasedLine;
+};
+struct D3dTargetBlend {
+    BOOL enable;
+    UINT src, dst, op, srcAlpha, dstAlpha, opAlpha;
+    UINT8 writeMask;
+};
+struct D3dBlendDesc {
+    BOOL alphaToCoverage, independent;
+    D3dTargetBlend target[8];
+};
+struct D3dViewport { float x, y, width, height, minDepth, maxDepth; };
+struct D3dBox { UINT left, top, front, right, bottom, back; };
+struct DxgiSwapDesc {
+    UINT width, height, format;
+    BOOL stereo;
+    UINT sampleCount, sampleQuality, usage, bufferCount, scaling, swapEffect;
+    UINT alphaMode, flags;
+};
+struct D3dConstants { float dst[4], src[4], view[4], tex[4], mip[4]; };
+static_assert(sizeof(D3dConstants) == 80, "constant buffer layout");
+
+enum D3dSlot {
+    kQueryInterface = 0,
+    // ID3D11Device
+    kDevCreateBuffer = 3, kDevCreateTexture2D = 5, kDevCreateShaderView = 7,
+    kDevCreateTargetView = 9, kDevCreateVertexShader = 12, kDevCreatePixelShader = 15,
+    kDevCreateBlendState = 20, kDevCreateRasterizerState = 22,
+    kDevCreateSamplerState = 23, kDevCheckFormatSupport = 29, kDevRemovedReason = 39,
+    // ID3D11DeviceContext
+    kCtxVsConstants = 7, kCtxPsResources = 8, kCtxPsShader = 9, kCtxPsSamplers = 10,
+    kCtxVsShader = 11, kCtxDraw = 13, kCtxPsConstants = 16, kCtxInputLayout = 17,
+    kCtxTopology = 24, kCtxRenderTargets = 33, kCtxBlendState = 35,
+    kCtxRasterizerState = 43, kCtxViewports = 44, kCtxScissors = 45,
+    kCtxUpdate = 48, kCtxClearTarget = 50, kCtxGenerateMips = 54,
+    kCtxClearState = 110, kCtxFlush = 111,
+    // DXGI
+    kDxgiGetParent = 6, kDxgiGetAdapter = 7, kDxgiSetLatency = 12,
+    kFactoryWindowAssociation = 8, kFactorySwapChainForHwnd = 15,
+    kSwapPresent = 8, kSwapGetBuffer = 9, kSwapResizeBuffers = 13,
+    // ID3DBlob
+    kBlobPointer = 3, kBlobSize = 4
+};
+
+static const UINT kDxgiBgra = 87; // DXGI_FORMAT_B8G8R8A8_UNORM
+static const HRESULT kDxgiRemoved = (HRESULT)0x887A0005L;
+static const HRESULT kDxgiReset = (HRESULT)0x887A0007L;
+static const int kTileGutter = 64; // neighbor pixels repeated around each tile
+static const int kMipLevels = 6; // level 5 still has two gutter texels for the filter
+static const bool kUseFlipModel = true; // false: always use the blt model
+
+static const char kShaders[] = R"(
+cbuffer Constants : register(b0) {
+    float4 dstRect, srcRect, viewInfo, texInfo, mipInfo;
+};
+Texture2D picture : register(t0);
+SamplerState pointClamp : register(s0);
+struct Vertex { float4 position : SV_Position; float2 texel : TEXCOORD0; };
+
+Vertex VsMain(uint id : SV_VertexID)
 {
-    typedef HRESULT (WINAPI* CreateFn)(int, REFIID, const void*, void**);
-    static const CreateFn create = [] {
-        CreateFn fn;
-        Bind(LoadLibraryExW(L"d2d1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32),
-             fn, "D2D1CreateFactory");
-        return fn;
-    }();
-    static const GUID iid = // ID2D1Factory
-        { 0x06152247, 0x6f50, 0x465a, { 0x92, 0x45, 0x11, 0x8b, 0xfd, 0x3b, 0x60, 0x07 } };
-    void* factory = nullptr;
-    if (!create || FAILED(create(0 /* single threaded */, iid, nullptr, &factory)))
-        factory = nullptr;
-    return D2dPtr(factory);
+    float2 corner = float2(id & 1, id >> 1);
+    uint turn = (uint)viewInfo.z;
+    float2 from = corner;
+    if (turn == 1) from = float2(corner.y, 1 - corner.x);
+    else if (turn == 2) from = 1 - corner;
+    else if (turn == 3) from = float2(1 - corner.y, corner.x);
+    float2 p = lerp(dstRect.xy, dstRect.zw, corner);
+    Vertex v;
+    v.position = float4(p.x / viewInfo.x * 2 - 1, 1 - p.y / viewInfo.y * 2, 0, 1);
+    v.texel = lerp(srcRect.xy, srcRect.zw, from);
+    return v;
 }
 
-static D2dPtr CreateD2dBitmap(void* target, int w, int h, UINT32 alphaMode)
+float4 CatmullRom(float t)
 {
-    const D2dSizeU size = { (UINT32)w, (UINT32)h };
-    const D2dBitmapProps props = { { kDxgiBgra, alphaMode }, 96.0f, 96.0f };
-    void* bitmap = nullptr;
-    if (FAILED(ComCall<HRESULT>(target, kTargetCreateBitmap, size, (const void*)nullptr,
-                                (UINT32)0, &props, &bitmap)))
-        bitmap = nullptr;
-    return D2dPtr(bitmap);
+    return float4(t * (-0.5 + t * (1.0 - 0.5 * t)),
+                  1.0 + t * t * (-2.5 + 1.5 * t),
+                  t * (0.5 + t * (2.0 - 1.5 * t)),
+                  t * t * (-0.5 + 0.5 * t));
 }
 
-// An image on the GPU. Images larger than the bitmap limit are split into tiles.
-struct D2dImage {
+float4 PsImage(Vertex v) : SV_Target
+{
+    float2 size = texInfo.zw;
+    float2 inverse = 1.0 / size;
+    float2 p = v.texel / texInfo.xy * size - 0.5;
+    float2 origin = floor(p);
+    float2 f = p - origin;
+    float4 wx = CatmullRom(f.x), wy = CatmullRom(f.y);
+    float3 sum = 0;
+    [unroll] for (int y = 0; y < 4; ++y) {
+        [unroll] for (int x = 0; x < 4; ++x) {
+            float2 at = clamp(origin + float2(x - 1, y - 1), 0, size - 1);
+            sum += picture.SampleLevel(pointClamp, (at + 0.5) * inverse, mipInfo.x).rgb
+                   * (wx[x] * wy[y]);
+        }
+    }
+    return float4(saturate(sum), 1);
+}
+
+float4 PsUi(Vertex v) : SV_Target
+{
+    return picture.Load(int3(v.position.xy, 0));
+}
+)";
+
+struct D3dApi {
+    HRESULT (WINAPI* createDevice)(void*, UINT, HMODULE, UINT, const UINT*, UINT, UINT,
+                                   void**, UINT*, void**) = nullptr;
+    HRESULT (WINAPI* compile)(const void*, SIZE_T, const char*, const void*, void*,
+                              const char*, const char*, UINT, UINT, void**,
+                              void**) = nullptr;
+    D3dApi()
+    {
+        Bind(LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32),
+             createDevice, "D3D11CreateDevice");
+        Bind(LoadLibraryExW(L"d3dcompiler_47.dll", nullptr,
+                            LOAD_LIBRARY_SEARCH_SYSTEM32),
+             compile, "D3DCompile");
+    }
+};
+
+static const D3dApi& GetD3d()
+{
+    static D3dApi api;
+    return api;
+}
+
+// A texture and its shader view. With several levels it can generate mipmaps.
+static bool CreateD3dTexture(void* device, int w, int h, int levels,
+                             ComPtr& texture, ComPtr& view)
+{
+    const D3dTextureDesc desc = { (UINT)w, (UINT)h, (UINT)levels, 1, kDxgiBgra, 1, 0, 0,
+                                  levels > 1 ? 0x28u : 0x8u, 0, levels > 1 ? 1u : 0u };
+    void* t = nullptr;
+    if (FAILED(ComCall<HRESULT>(device, kDevCreateTexture2D, &desc,
+                                (const void*)nullptr, &t)))
+        return false;
+    texture.reset(t);
+    void* s = nullptr;
+    if (FAILED(ComCall<HRESULT>(device, kDevCreateShaderView, t,
+                                (const void*)nullptr, &s)))
+        return false;
+    view.reset(s);
+    return true;
+}
+
+// An image on the GPU. Images larger than the texture limit are split into tiles.
+struct D3dImage {
     struct Tile {
-        D2dPtr bitmap;
-        D2dRectU area; // pixels held by the bitmap, including the gutter
-        D2dRectU core; // pixels this tile is responsible for drawing
+        ComPtr texture, view;
+        RECT area; // pixels held by the texture, including the gutter
+        RECT core; // pixels this tile is responsible for drawing
+        bool staleMips;
     };
     std::vector<Tile> tiles;
-    int width = 0, height = 0;
+    int width = 0, height = 0, levels = 1;
     uint64_t revision = 0;
 
     void Reset()
     {
         tiles.clear();
         width = height = 0;
+        levels = 1;
         revision = 0;
     }
 
-    bool Upload(void* target, int limit, const Picture& pic)
+    bool Upload(void* device, void* context, int limit, bool mipmaps, const Picture& pic)
     {
         if (pic.revision == revision) return true;
         const Image& img = pic.full;
         if (img.width <= 0 || img.height <= 0 || limit <= 0) return false;
         if (img.width != width || img.height != height) {
             Reset();
-            // Only an axis longer than one bitmap is split and needs a gutter.
-            const int gx = img.width > limit ? std::min(kTileGutter, limit / 4) : 0;
-            const int gy = img.height > limit ? std::min(kTileGutter, limit / 4) : 0;
+            while (mipmaps && levels < kMipLevels &&
+                   (std::max(img.width, img.height) >> levels) > 0)
+                ++levels;
+            // Only an axis longer than one texture is split and needs a gutter.
+            const int gx = img.width > limit ? kTileGutter : 0;
+            const int gy = img.height > limit ? kTileGutter : 0;
             const int stepX = limit - 2 * gx, stepY = limit - 2 * gy;
             for (int y = 0; y < img.height; y += stepY) {
                 for (int x = 0; x < img.width; x += stepX) {
                     const int right = std::min(img.width, x + stepX);
                     const int bottom = std::min(img.height, y + stepY);
                     const int x0 = std::max(0, x - gx), y0 = std::max(0, y - gy);
-                    const int w = std::min(img.width, right + gx) - x0;
-                    const int h = std::min(img.height, bottom + gy) - y0;
-                    // Alpha is ignored: media pixels are always shown opaque.
-                    D2dPtr bitmap = CreateD2dBitmap(target, w, h, kD2dIgnoreAlpha);
-                    if (!bitmap) {
+                    const int x1 = std::min(img.width, right + gx);
+                    const int y1 = std::min(img.height, bottom + gy);
+                    Tile t;
+                    t.area = { x0, y0, x1, y1 };
+                    t.core = { x, y, right, bottom };
+                    t.staleMips = true;
+                    if (!CreateD3dTexture(device, x1 - x0, y1 - y0, levels,
+                                          t.texture, t.view)) {
                         Reset();
                         return false;
                     }
-                    const D2dRectU area = { (UINT32)x0, (UINT32)y0,
-                                            (UINT32)(x0 + w), (UINT32)(y0 + h) };
-                    const D2dRectU core = { (UINT32)x, (UINT32)y,
-                                            (UINT32)right, (UINT32)bottom };
-                    tiles.push_back({ std::move(bitmap), area, core });
+                    tiles.push_back(std::move(t));
                 }
             }
             width = img.width;
             height = img.height;
         }
-        for (const Tile& t : tiles) {
+        for (Tile& t : tiles) {
             const void* pixels =
                 &img.pixels[((size_t)t.area.top * img.width + t.area.left) * 4];
-            if (FAILED(ComCall<HRESULT>(t.bitmap.get(), kBitmapCopyFromMemory,
-                                        (const D2dRectU*)nullptr, pixels,
-                                        (UINT32)(img.width * 4))))
-                return false;
+            ComCall<void>(context, kCtxUpdate, t.texture.get(), 0u,
+                          (const D3dBox*)nullptr, pixels, (UINT)(img.width * 4), 0u);
+            t.staleMips = true; // generated only when a smaller level is drawn
         }
         revision = pic.revision;
         return true;
     }
-
-    // Draws into 'dst' (the box after rotation). Call between Begin and End.
-    // With a device context, 'fast' selects bilinear sampling for a moving image;
-    // otherwise the GPU prefilters and uses high quality cubic filtering.
-    // 'context' may be null, in which case the bilinear sampler is used.
-    void Draw(void* target, void* context, const RECT& dst, int rotation,
-              SIZE screen, bool fast) const
-    {
-        const float cx = (dst.left + dst.right) * 0.5f;
-        const float cy = (dst.top + dst.bottom) * 0.5f;
-        float w = (float)Width(dst), h = (float)Height(dst); // before rotation
-        if (rotation == 90 || rotation == 270) std::swap(w, h);
-        const float left = cx - w * 0.5f, top = cy - h * 0.5f;
-
-        const float c = rotation == 0 ? 1.0f : rotation == 180 ? -1.0f : 0.0f;
-        const float s = rotation == 90 ? 1.0f : rotation == 270 ? -1.0f : 0.0f;
-        const D2dMatrix turn = { c, s, -s, c,
-                                 cx - c * cx + s * cy, cy - s * cx - c * cy };
-        const float sx = w / width, sy = h / height;
-        const UINT32 mode = fast ? kD2dLinear : kD2dHighQualityCubic;
-        // Source pixels the filter needs beyond the visible ones.
-        const float padX = fast ? 1.0f : ceilf(2.0f * std::max(1.0f, 1.0f / sx)) + 2.0f;
-        const float padY = fast ? 1.0f : ceilf(2.0f * std::max(1.0f, 1.0f / sy)) + 2.0f;
-        // The screen's opposite corners, relative to the turn's translation.
-        const float ax = -turn.dx, ay = -turn.dy;
-        const float bx = screen.cx - turn.dx, by = screen.cy - turn.dy;
-        const D2dMatrix identity = { 1, 0, 0, 1, 0, 0 };
-        const bool tiled = tiles.size() > 1;
-        for (const Tile& t : tiles) {
-            // The screen area this tile owns. Neighbors share exact edge values.
-            const float cl = left + (float)t.core.left * sx;
-            const float ct = top + (float)t.core.top * sy;
-            const float cr = left + (float)t.core.right * sx;
-            const float cb = top + (float)t.core.bottom * sy;
-            const float px0 = c * cl - s * ct + turn.dx, py0 = s * cl + c * ct + turn.dy;
-            const float px1 = c * cr - s * cb + turn.dx, py1 = s * cr + c * cb + turn.dy;
-            const D2dRectF clip = { std::min(px0, px1), std::min(py0, py1),
-                                    std::max(px0, px1), std::max(py0, py1) };
-            if (clip.right <= 0 || clip.bottom <= 0 ||
-                clip.left >= (float)screen.cx || clip.top >= (float)screen.cy)
-                continue; // off screen: no work at all
-
-            // Tile offset, then scale, then the turn about the center.
-            const float x = left + t.area.left * sx, y = top + t.area.top * sy;
-            const float tw = (float)(t.area.right - t.area.left);
-            const float th = (float)(t.area.bottom - t.area.top);
-            D2dRectF src = { 0, 0, tw, th };
-            if (context) {
-                // The screen mapped back into this tile's pixels.
-                const float u0 = (c * ax + s * ay - x) / sx;
-                const float u1 = (c * bx + s * by - x) / sx;
-                const float v0 = (c * ay - s * ax - y) / sy;
-                const float v1 = (c * by - s * bx - y) / sy;
-                src = {
-                    std::max(0.0f, floorf(std::min(u0, u1)) - padX),
-                    std::max(0.0f, floorf(std::min(v0, v1)) - padY),
-                    std::min(tw, ceilf(std::max(u0, u1)) + padX),
-                    std::min(th, ceilf(std::max(v0, v1)) + padY) };
-                if (src.left >= src.right || src.top >= src.bottom) continue;
-            }
-
-            // The clip keeps each gutter from drawing over the neighboring tile.
-            if (tiled) {
-                ComCall<void>(target, kTargetSetTransform, &identity);
-                ComCall<void>(target, kTargetPushClip, &clip, kD2dAliased);
-            }
-            if (context) {
-                // The offset is applied before the transform, so it is in tile pixels.
-                const D2dPoint2F offset = { src.left, src.top };
-                const D2dMatrix place = { c * sx, s * sx, -s * sy, c * sy,
-                                          c * x - s * y + turn.dx,
-                                          s * x + c * y + turn.dy };
-                ComCall<void>(target, kTargetSetTransform, &place);
-                ComCall<void>(context, kCtxDrawImage, t.bitmap.get(),
-                              &offset, &src, mode, kD2dSourceOver);
-            } else {
-                const D2dRectF to = { x, y, x + tw * sx, y + th * sy };
-                ComCall<void>(target, kTargetSetTransform, &turn);
-                ComCall<void>(target, kTargetDrawBitmap, t.bitmap.get(), &to, 1.0f,
-                              kD2dLinear, (const D2dRectF*)nullptr);
-            }
-            if (tiled) ComCall<void>(target, kTargetPopClip);
-        }
-        ComCall<void>(target, kTargetSetTransform, &identity);
-    }
 };
 
-// A render target attached to one of our windows.
-struct D2dSurface {
+// The device, shaders and swap chain of one viewer window.
+struct D3dSurface {
     HWND window = nullptr;
-    D2dPtr target;
-    D2dPtr context; // ID2D1DeviceContext of 'target'; null if unavailable
+    ComPtr device, context, vertexShader, imageShader, uiShader;
+    ComPtr constants, sampler, raster, blend, swap, targetView;
     SIZE size = {};
-    int limit = 4096;
-    D2dImage frame;
-    D2dPtr ui;
+    int limit = 8192;
+    bool mipmaps = false;
+    int losses = 0; // consecutive device losses
+    D3dImage frame;
+    ComPtr ui, uiView;
     SIZE uiSize = {};
+
+    D3dSurface() = default;
+    D3dSurface(const D3dSurface&) = delete;
+    D3dSurface& operator=(const D3dSurface&) = delete;
+    ~D3dSurface() { Reset(); }
 
     void DropUi()
     {
+        uiView.reset();
         ui.reset();
         uiSize = {};
     }
 
     void Reset()
     {
+        if (context) ComCall<void>(context.get(), kCtxClearState);
         frame.Reset();
         DropUi();
+        targetView.reset();
+        swap.reset();
+        // A flip chain must really be gone before the window can get another.
+        if (context) ComCall<void>(context.get(), kCtxFlush);
+        blend.reset();
+        raster.reset();
+        sampler.reset();
+        constants.reset();
+        uiShader.reset();
+        imageShader.reset();
+        vertexShader.reset();
         context.reset();
-        target.reset();
+        device.reset();
         window = nullptr;
         size = {};
     }
 
-    // Creates the target, or resizes it after the window changed size.
-    // 'changed' is set when the whole window content has to be rebuilt.
-    bool Prepare(void* factory, HWND hwnd, bool& changed)
+    bool Shader(const char* entry, const char* profile, int slot, ComPtr& out)
+    {
+        void* code = nullptr;
+        void* errors = nullptr;
+        const HRESULT hr = GetD3d().compile(kShaders, sizeof(kShaders) - 1, nullptr,
+                                            nullptr, nullptr, entry, profile, 0, 0,
+                                            &code, &errors);
+        const ComPtr codeGuard(code), errorGuard(errors);
+        if (FAILED(hr) || !code) return false;
+        void* shader = nullptr;
+        if (FAILED(ComCall<HRESULT>(device.get(), slot,
+                                    ComCall<void*>(code, kBlobPointer),
+                                    ComCall<SIZE_T>(code, kBlobSize),
+                                    (void*)nullptr, &shader)))
+            return false;
+        out.reset(shader);
+        return true;
+    }
+
+    // Creates the device and everything that does not depend on the window.
+    bool Init()
+    {
+        if (device) return true;
+        const D3dApi& api = GetD3d();
+        if (!api.createDevice || !api.compile) return false;
+        const UINT wanted[] = { 0xb000, 0xa100, 0xa000 }; // 11.0, 10.1, 10.0
+        void* d = nullptr;
+        void* c = nullptr;
+        UINT level = 0;
+        for (UINT driver : { 1u /* hardware */, 5u /* WARP */ }) {
+            if (SUCCEEDED(api.createDevice(nullptr, driver, nullptr, 0x20 /* BGRA */,
+                                           wanted, 3, 7, &d, &level, &c)))
+                break;
+            d = c = nullptr;
+        }
+        if (!d || !c) return false;
+        device.reset(d);
+        context.reset(c);
+        limit = level >= 0xb000 ? 16384 : 8192;
+        UINT support = 0;
+        mipmaps = SUCCEEDED(ComCall<HRESULT>(d, kDevCheckFormatSupport, kDxgiBgra,
+                                             &support)) && (support & 0x2000);
+
+        bool ok = Shader("VsMain", "vs_4_0", kDevCreateVertexShader, vertexShader) &&
+                  Shader("PsImage", "ps_4_0", kDevCreatePixelShader, imageShader) &&
+                  Shader("PsUi", "ps_4_0", kDevCreatePixelShader, uiShader);
+
+        const D3dBufferDesc buffer = { sizeof(D3dConstants), 0, 4, 0, 0, 0 };
+        const D3dSamplerDesc point =
+            { 0, 3, 3, 3, 0.0f, 1, 1, { 0, 0, 0, 0 }, 0.0f, 1000.0f };
+        const D3dRasterizerDesc scissor =
+            { 3, 1, FALSE, 0, 0.0f, 0.0f, TRUE, TRUE, FALSE, FALSE };
+        D3dBlendDesc premultiplied = {};
+        premultiplied.target[0] = { TRUE, 2, 6, 1, 2, 6, 1, 15 };
+
+        void* made = nullptr;
+        ok = ok && SUCCEEDED(ComCall<HRESULT>(d, kDevCreateBuffer, &buffer,
+                                              (const void*)nullptr, &made));
+        if (ok) constants.reset(made);
+        ok = ok && SUCCEEDED(ComCall<HRESULT>(d, kDevCreateSamplerState, &point, &made));
+        if (ok) sampler.reset(made);
+        ok = ok && SUCCEEDED(ComCall<HRESULT>(d, kDevCreateRasterizerState,
+                                              &scissor, &made));
+        if (ok) raster.reset(made);
+        ok = ok && SUCCEEDED(ComCall<HRESULT>(d, kDevCreateBlendState,
+                                              &premultiplied, &made));
+        if (ok) blend.reset(made);
+        if (!ok) Reset();
+        return ok;
+    }
+
+    bool CreateSwapChain(HWND hwnd, SIZE wanted)
+    {
+        static const GUID deviceIid = // IDXGIDevice
+            { 0x54ec77fa, 0x1377, 0x44e6,
+              { 0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c } };
+        static const GUID device1Iid = // IDXGIDevice1
+            { 0x77db970f, 0x6276, 0x48ba,
+              { 0xba, 0x28, 0x07, 0x01, 0x43, 0xb4, 0x39, 0x2c } };
+        static const GUID factoryIid = // IDXGIFactory2
+            { 0x50c83a1c, 0xe072, 0x4c48,
+              { 0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0 } };
+
+        void* p = nullptr;
+        if (SUCCEEDED(ComCall<HRESULT>(device.get(), kQueryInterface, &device1Iid, &p))) {
+            const ComPtr latency(p);
+            ComCall<HRESULT>(p, kDxgiSetLatency, 1u); // never queue stale frames
+        }
+        if (FAILED(ComCall<HRESULT>(device.get(), kQueryInterface, &deviceIid, &p)))
+            return false;
+        const ComPtr dxgi(p);
+        if (FAILED(ComCall<HRESULT>(dxgi.get(), kDxgiGetAdapter, &p))) return false;
+        const ComPtr adapter(p);
+        if (FAILED(ComCall<HRESULT>(adapter.get(), kDxgiGetParent, &factoryIid, &p)))
+            return false;
+        const ComPtr factory(p);
+
+        DxgiSwapDesc desc = { (UINT)wanted.cx, (UINT)wanted.cy, kDxgiBgra, FALSE, 1, 0,
+                              0x20 /* render target */, 2, 0 /* stretch */,
+                              4 /* FLIP_DISCARD */, 0, 0 };
+        void* created = nullptr;
+        auto create = [&]() {
+            return SUCCEEDED(ComCall<HRESULT>(
+                factory.get(), kFactorySwapChainForHwnd, device.get(), hwnd,
+                (const DxgiSwapDesc*)&desc, (const void*)nullptr, (void*)nullptr,
+                &created));
+        };
+        if (!kUseFlipModel || !create()) {
+            desc.swapEffect = 0; // DISCARD
+            desc.bufferCount = 1;
+            if (!create()) return false;
+        }
+        swap.reset(created);
+        ComCall<HRESULT>(factory.get(), kFactoryWindowAssociation, hwnd,
+                         2u /* no Alt+Enter */);
+        window = hwnd;
+        size = wanted;
+        return true;
+    }
+
+    // Creates or resizes the swap chain. 'changed' is set when the whole window
+    // content has to be rebuilt.
+    bool Prepare(HWND hwnd, bool& changed)
     {
         changed = false;
         RECT rc = {};
         GetClientRect(hwnd, &rc);
         if (IsRectEmpty(&rc)) return false;
-        const D2dSizeU wanted = { (UINT32)rc.right, (UINT32)rc.bottom };
+        const SIZE wanted = { rc.right, rc.bottom };
 
-        if (target && window != hwnd) Reset();
-        if (target) {
-            if (size.cx == rc.right && size.cy == rc.bottom) return true;
-            if (SUCCEEDED(ComCall<HRESULT>(target.get(), kTargetResize, &wanted))) {
-                size = { rc.right, rc.bottom };
+        if (swap && window != hwnd) Reset();
+        if (swap && (size.cx != wanted.cx || size.cy != wanted.cy)) {
+            ComCall<void>(context.get(), kCtxRenderTargets, 0u, (void**)nullptr,
+                          (void*)nullptr);
+            targetView.reset(); // no back buffer references may remain
+            if (SUCCEEDED(ComCall<HRESULT>(swap.get(), kSwapResizeBuffers, 0u,
+                                           (UINT)wanted.cx, (UINT)wanted.cy, 0u, 0u))) {
+                size = wanted;
                 changed = true;
-                return true;
+            } else {
+                Reset();
             }
-            Reset();
         }
-
-        // 96 DPI, so that one unit is one pixel.
-        const D2dTargetProps props =
-            { 0, { kDxgiBgra, kD2dPremultiplied }, 96.0f, 96.0f, 0, 0 };
-        const D2dHwndProps hwndProps = { hwnd, wanted, kD2dPresentImmediately };
-        void* created = nullptr;
-        if (FAILED(ComCall<HRESULT>(factory, kFactoryCreateHwndTarget,
-                                    &props, &hwndProps, &created)) || !created)
-            return false;
-        target.reset(created);
-        static const GUID contextIid = // ID2D1DeviceContext
-            { 0xe8f7fe7a, 0x191c, 0x466d,
-              { 0xad, 0x95, 0x97, 0x56, 0x78, 0xbd, 0xa9, 0x98 } };
-        void* queried = nullptr;
-        if (SUCCEEDED(ComCall<HRESULT>(created, kComQueryInterface,
-                                       &contextIid, &queried)))
-            context.reset(queried);
-        window = hwnd;
-        const UINT32 most = ComCall<UINT32>(target.get(), kTargetGetMaxBitmapSize);
-        limit = most ? (int)most : 4096;
-        size = { rc.right, rc.bottom };
-        changed = true;
+        if (!swap) {
+            if (!Init() || !CreateSwapChain(hwnd, wanted)) {
+                Reset();
+                return false;
+            }
+            changed = true;
+        }
+        if (!targetView) {
+            static const GUID textureIid = // ID3D11Texture2D
+                { 0x6f15aaf2, 0xd208, 0x4e89,
+                  { 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c } };
+            void* p = nullptr;
+            if (FAILED(ComCall<HRESULT>(swap.get(), kSwapGetBuffer, 0u,
+                                        &textureIid, &p))) {
+                Reset();
+                return false;
+            }
+            const ComPtr buffer(p);
+            if (FAILED(ComCall<HRESULT>(device.get(), kDevCreateTargetView, p,
+                                        (const void*)nullptr, &p))) {
+                Reset();
+                return false;
+            }
+            targetView.reset(p);
+        }
         return true;
+    }
+
+    bool Upload(const Picture& pic)
+    {
+        return frame.Upload(device.get(), context.get(), limit, mipmaps, pic);
     }
 
     void Begin()
     {
-        const D2dMatrix identity = { 1, 0, 0, 1, 0, 0 };
-        const D2dColorF black = { 0, 0, 0, 1 };
-        ComCall<void>(target.get(), kTargetBeginDraw);
-        ComCall<void>(target.get(), kTargetSetAntialiasMode, kD2dAliased);
-        ComCall<void>(target.get(), kTargetSetTransform, &identity);
-        ComCall<void>(target.get(), kTargetClear, &black);
+        void* c = context.get();
+        void* rt = targetView.get();
+        void* cb = constants.get();
+        void* ss = sampler.get();
+        const float black[4] = { 0, 0, 0, 1 };
+        const D3dViewport viewport = { 0, 0, (float)size.cx, (float)size.cy, 0, 1 };
+        ComCall<void>(c, kCtxRenderTargets, 1u, &rt, (void*)nullptr);
+        ComCall<void>(c, kCtxClearTarget, rt, (const float*)black);
+        ComCall<void>(c, kCtxViewports, 1u, &viewport);
+        ComCall<void>(c, kCtxRasterizerState, raster.get());
+        ComCall<void>(c, kCtxInputLayout, (void*)nullptr);
+        ComCall<void>(c, kCtxTopology, 5u /* triangle strip */);
+        ComCall<void>(c, kCtxVsShader, vertexShader.get(), (void*)nullptr, 0u);
+        ComCall<void>(c, kCtxVsConstants, 0u, 1u, &cb);
+        ComCall<void>(c, kCtxPsConstants, 0u, 1u, &cb);
+        ComCall<void>(c, kCtxPsSamplers, 0u, 1u, &ss);
     }
 
-    // Presents. On failure everything is released and false is returned.
-    bool End()
+    void Quad(const D3dConstants& values, const RECT& clip, void* view)
     {
-        const HRESULT result = ComCall<HRESULT>(target.get(), kTargetEndDraw,
-                                                (UINT64*)nullptr, (UINT64*)nullptr);
-        if (SUCCEEDED(result)) return true;
-        const HWND hwnd = window;
-        Reset();
-        if (result == kD2dRecreateTarget) InvalidateRect(hwnd, nullptr, FALSE);
-        return false;
+        void* c = context.get();
+        ComCall<void>(c, kCtxUpdate, constants.get(), 0u, (const D3dBox*)nullptr,
+                      (const void*)&values, 0u, 0u);
+        ComCall<void>(c, kCtxScissors, 1u, &clip);
+        ComCall<void>(c, kCtxPsResources, 0u, 1u, &view);
+        ComCall<void>(c, kCtxDraw, 4u, 0u);
+    }
+
+    // Draws the uploaded image into 'dst' (the box after rotation).
+    void DrawImage(const RECT& dst, int rotation)
+    {
+        if (frame.tiles.empty()) return;
+        const float cx = (dst.left + dst.right) * 0.5f;
+        const float cy = (dst.top + dst.bottom) * 0.5f;
+        float w = (float)Width(dst), h = (float)Height(dst); // before rotation
+        if (rotation == 90 || rotation == 270) std::swap(w, h);
+        if (w <= 0 || h <= 0) return;
+        const float left = cx - w * 0.5f, top = cy - h * 0.5f;
+        const float c = rotation == 0 ? 1.0f : rotation == 180 ? -1.0f : 0.0f;
+        const float s = rotation == 90 ? 1.0f : rotation == 270 ? -1.0f : 0.0f;
+        const float dx = cx - c * cx + s * cy, dy = cy - s * cx - c * cy;
+        const float sx = w / frame.width, sy = h / frame.height;
+
+        // Source pixels per screen pixel decide which mip level the 16 taps read.
+        const float ratio = std::max(1.0f / sx, 1.0f / sy);
+        const int mip = ratio > 1.0f
+            ? std::clamp((int)floorf(log2f(ratio) + 0.25f), 0, frame.levels - 1) : 0;
+
+        ComCall<void>(context.get(), kCtxPsShader, imageShader.get(), (void*)nullptr, 0u);
+        ComCall<void>(context.get(), kCtxBlendState, (void*)nullptr,
+                      (const float*)nullptr, 0xFFFFFFFFu);
+        for (D3dImage::Tile& t : frame.tiles) {
+            // The screen area this tile owns. Neighbors share exact edge values.
+            const float cl = left + t.core.left * sx, ct = top + t.core.top * sy;
+            const float cr = left + t.core.right * sx, cb = top + t.core.bottom * sy;
+            const float px0 = c * cl - s * ct + dx, py0 = s * cl + c * ct + dy;
+            const float px1 = c * cr - s * cb + dx, py1 = s * cr + c * cb + dy;
+            const float l = std::min(px0, px1), r = std::max(px0, px1);
+            const float u = std::min(py0, py1), b = std::max(py0, py1);
+            // Rounded like the rasterizer, so tiles neither overlap nor leave gaps.
+            const RECT clip = {
+                (LONG)std::max(0.0f, ceilf(l - 0.5f)),
+                (LONG)std::max(0.0f, ceilf(u - 0.5f)),
+                (LONG)std::min((float)size.cx, ceilf(r - 0.5f)),
+                (LONG)std::min((float)size.cy, ceilf(b - 0.5f)) };
+            if (clip.left >= clip.right || clip.top >= clip.bottom) continue; // off screen
+
+            if (mip && t.staleMips) {
+                ComCall<void>(context.get(), kCtxGenerateMips, t.view.get());
+                t.staleMips = false;
+            }
+            const int tw = Width(t.area), th = Height(t.area);
+            const D3dConstants values = {
+                { l, u, r, b },
+                { (float)(t.core.left - t.area.left), (float)(t.core.top - t.area.top),
+                  (float)(t.core.right - t.area.left),
+                  (float)(t.core.bottom - t.area.top) },
+                { (float)size.cx, (float)size.cy, (float)(rotation / 90), 0 },
+                { (float)tw, (float)th, (float)std::max(1, tw >> mip),
+                  (float)std::max(1, th >> mip) },
+                { (float)mip, 0, 0, 0 } };
+            Quad(values, clip, t.view.get());
+        }
     }
 
     // Uploads the changed part of the premultiplied overlay.
     void UploadUi(const BYTE* bits, SIZE full, RECT changed)
     {
-        if (!target) return;
+        if (!device) return;
         if (!ui || uiSize.cx != full.cx || uiSize.cy != full.cy) {
             DropUi();
-            ui = CreateD2dBitmap(target.get(), full.cx, full.cy, kD2dPremultiplied);
-            if (!ui) return;
+            if (!CreateD3dTexture(device.get(), full.cx, full.cy, 1, ui, uiView)) {
+                DropUi();
+                return;
+            }
             uiSize = full;
             changed = { 0, 0, full.cx, full.cy };
         }
         if (IsRectEmpty(&changed)) return;
-        const D2dRectU to = { (UINT32)changed.left, (UINT32)changed.top,
-                              (UINT32)changed.right, (UINT32)changed.bottom };
-        const void* from =
-            bits + ((size_t)changed.top * full.cx + changed.left) * 4;
-        if (FAILED(ComCall<HRESULT>(ui.get(), kBitmapCopyFromMemory, &to, from,
-                                    (UINT32)(full.cx * 4))))
-            DropUi();
+        const D3dBox box = { (UINT)changed.left, (UINT)changed.top, 0,
+                             (UINT)changed.right, (UINT)changed.bottom, 1 };
+        const void* from = bits + ((size_t)changed.top * full.cx + changed.left) * 4;
+        ComCall<void>(context.get(), kCtxUpdate, ui.get(), 0u, &box, from,
+                      (UINT)(full.cx * 4), 0u);
     }
 
     void DrawUi() // 1:1
     {
-        const D2dRectF to = { 0, 0, (float)uiSize.cx, (float)uiSize.cy };
-        ComCall<void>(target.get(), kTargetDrawBitmap, ui.get(), &to, 1.0f,
-                      kD2dNearest, (const D2dRectF*)nullptr);
+        if (!uiView) return;
+        const float w = (float)uiSize.cx, h = (float)uiSize.cy;
+        const RECT all = { 0, 0, size.cx, size.cy };
+        const D3dConstants values = { { 0, 0, w, h }, { 0, 0, w, h },
+            { (float)size.cx, (float)size.cy, 0, 0 }, { w, h, w, h }, { 0, 0, 0, 0 } };
+        ComCall<void>(context.get(), kCtxPsShader, uiShader.get(), (void*)nullptr, 0u);
+        ComCall<void>(context.get(), kCtxBlendState, blend.get(),
+                      (const float*)nullptr, 0xFFFFFFFFu);
+        Quad(values, all, uiView.get());
+    }
+
+    // Presents. On device loss everything is released and rebuilt by the next paint.
+    bool End()
+    {
+        const HRESULT result = ComCall<HRESULT>(swap.get(), kSwapPresent, 0u, 0u);
+        const bool lost = result == kDxgiRemoved || result == kDxgiReset ||
+            FAILED(ComCall<HRESULT>(device.get(), kDevRemovedReason));
+        if (SUCCEEDED(result) && !lost) {
+            losses = 0;
+            return true;
+        }
+        const HWND hwnd = window;
+        Reset();
+        if (++losses <= 3) InvalidateRect(hwnd, nullptr, FALSE);
+        return false;
     }
 };
 
@@ -3634,9 +3867,8 @@ struct Viewer {
     HHOOK closing = nullptr; // sees the frame being closed or hidden
 
     // Rendering
-    D2dPtr factory; // used by this window's thread only
     bool rendering = false; // guards against re-entry from window messages
-    D2dSurface main; // the viewer window, also used for zoom
+    D3dSurface main; // the viewer window, also used for zoom
     HDC uiDc = nullptr; // offscreen UI bitmap, present only while UI is visible
     HBITMAP uiDib = nullptr;
     HGDIOBJ uiOld = nullptr;
@@ -3658,7 +3890,6 @@ struct Viewer {
     RECT view = {}; // the fitted image, client coordinates
     std::wstring toast; // short centered text
     bool zooming = false; // true while the button is held
-    bool zoomSettled = false; // at rest: draw the zoomed image in high quality
     bool unclipped = false; // the window region was lifted for zoom
     int panX = 0, panY = 0; // zoomed image offset in the window (never > 0)
 
@@ -3913,7 +4144,7 @@ static void LockView(HWND hwnd, Viewer* v)
 }
 
 // ================================================================ UI overlays
-// GDI only rasterizes text into an offscreen bitmap; Direct2D draws it on screen.
+// GDI only rasterizes text into an offscreen bitmap; Direct3D 11 draws it on screen.
 
 // The system message font, shared by all overlays.
 struct UiText {
@@ -4275,21 +4506,21 @@ static void ReleaseTurn(HWND hwnd); // defined with the input gate
 // Draws the viewer window: the media, then the UI texture.
 static void Render(HWND hwnd, Viewer* v)
 {
-    if (!v->factory || v->rendering) return;
+    if (v->rendering) return;
     const bool picture = v->shown && !IsRectEmpty(&v->view);
     if (!picture && v->message.empty()) return; // nothing is painted behind the media
     v->rendering = true;
     bool changed = false, onScreen = false;
-    D2dSurface& s = v->main;
-    if (s.Prepare(v->factory.get(), hwnd, changed)) {
+    D3dSurface& s = v->main;
+    if (s.Prepare(hwnd, changed)) {
         if (changed) v->uiDirty = true;
         const bool zooming = v->zooming && v->shown &&
                              v->shown->source.cx > 0 && v->shown->source.cy > 0;
         // The UI is hidden while zooming; it stays dirty until the zoom ends.
         if (v->uiDirty && !zooming) UpdateOverlay(hwnd, v);
+        const bool uploaded = picture && s.Upload(*v->shown);
         s.Begin();
-        bool drawn = false;
-        if (picture && s.frame.Upload(s.target.get(), s.limit, *v->shown)) {
+        if (uploaded) {
             RECT dst = v->view;
             if (zooming) {
                 RECT client = {};
@@ -4297,15 +4528,13 @@ static void Render(HWND hwnd, Viewer* v)
                 const SIZE zoomSize = ZoomSize(v->shown->source, client);
                 dst = { v->panX, v->panY, v->panX + zoomSize.cx, v->panY + zoomSize.cy };
             }
-            s.frame.Draw(s.target.get(), s.context.get(), dst, v->shown->rotation,
-                         s.size, zooming && !v->zoomSettled);
-            drawn = true;
+            s.DrawImage(dst, v->shown->rotation);
         }
-        if (!zooming && s.ui && !v->boxes.empty()) s.DrawUi();
+        if (!zooming && !v->boxes.empty()) s.DrawUi();
         if (!s.End()) {
             v->uiDirty = true;
         } else {
-            onScreen = drawn;
+            onScreen = uploaded;
             if (!v->zooming && v->unclipped) { // the fitted picture is up again
                 v->unclipped = false;
                 ClipFrame(hwnd, v);
@@ -4320,15 +4549,6 @@ static void Render(HWND hwnd, Viewer* v)
 }
 
 // ================================================================ Fullscreen zoom
-
-// Switches to the fast pass and restarts the wait for the high quality one.
-static void UnsettleZoom(HWND hwnd, Viewer* v)
-{
-    v->zoomSettled = false;
-    // If no timer can be created, stay in high quality rather than stay soft.
-    if (!SetTimer(hwnd, kZoomSettleTimer, kZoomSettleMs, nullptr))
-        v->zoomSettled = true;
-}
 
 // Maps the cursor position in the window to the zoomed image offset.
 // force repaints even if the offset is unchanged (new zoom or new page).
@@ -4350,7 +4570,6 @@ static void UpdateZoom(HWND hwnd, Viewer* v, POINT cursorClient, bool force = fa
 
     const bool moved = px != v->panX || py != v->panY;
     if (force || moved) {
-        if (moved) UnsettleZoom(hwnd, v);
         v->panX = px;
         v->panY = py;
         Repaint(hwnd); // mouse moves coalesce into one paint
@@ -4361,8 +4580,6 @@ static void EndZoom(HWND hwnd, Viewer* v)
 {
     // Cleared first: ReleaseCapture sends WM_CAPTURECHANGED straight back to us.
     v->zooming = false;
-    v->zoomSettled = false;
-    KillTimer(hwnd, kZoomSettleTimer);
     v->panX = v->panY = 0;
     GetCursorPos(&v->last);
     if (GetCapture() == hwnd) ReleaseCapture();
@@ -4391,7 +4608,6 @@ static void BeginZoom(HWND hwnd, Viewer* v, POINT click)
     v->zooming = true;
     v->unclipped = true;
     SetCapture(hwnd);
-    UnsettleZoom(hwnd, v); // also covers a click that does not move the offset
     UpdateZoom(hwnd, v, ClientCursor(hwnd), true);
     ClipFrame(hwnd, v); // lifts the region
     UpdateWindow(hwnd);
@@ -4940,7 +5156,6 @@ static void Unload(HWND hwnd, Viewer* v)
 {
     KillTimer(hwnd, kAnimTimer);
     KillTimer(hwnd, kToastTimer);
-    KillTimer(hwnd, kZoomSettleTimer);
     v->toast.clear();
     v->seeking = false;
     EndZoom(hwnd, v); // also releases the mouse
@@ -5113,14 +5328,14 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case WM_CREATE:
         GetCursorPos(&v->last);
-        v->factory = CreateD2dFactory();
+        v->main.Init(); // device and shaders, ahead of the first file
         v->keys = SetWindowsHookExW(WH_GETMESSAGE, KeyHook, nullptr, GetCurrentThreadId());
         v->closing = SetWindowsHookExW(WH_CALLWNDPROC, CloseHook, nullptr,
                                        GetCurrentThreadId());
         return 0;
 
     case DVPLUGINMSG_LOADW:
-        if (!v->factory) return FALSE; // no Direct2D: let Opus use its own viewer
+        if (!v->main.Init()) return FALSE; // no D3D11: let Opus use its own viewer
         return Load(hwnd, v, reinterpret_cast<const wchar_t*>(lp));
 
     case kStep: {
@@ -5334,12 +5549,6 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             KillTimer(hwnd, kToastTimer);
             v->toast.clear();
             Redraw(hwnd);
-        } else if (wp == kZoomSettleTimer) {
-            KillTimer(hwnd, kZoomSettleTimer);
-            if (v->zooming) {
-                v->zoomSettled = true;
-                Repaint(hwnd);
-            }
         } else if (wp == kAnimTimer) {
             NextFrame(hwnd, v);
         } else if (wp == kTurnTimer) {
@@ -5380,7 +5589,6 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         v->retired.clear(); // waits for the threads before the DLL can unload
         v->retiredMedia.clear();
         v->main.Reset();
-        v->factory.reset();
         return 0;
 
     case WM_NCDESTROY:
