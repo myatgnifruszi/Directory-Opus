@@ -73,8 +73,6 @@ static const UINT_PTR kCounterTimer = 1;
 static const UINT_PTR kAnimTimer = 2;
 static const UINT_PTR kToastTimer = 3;
 static const UINT_PTR kTurnTimer = 4; // Opus loaded nothing (end of the folder)
-static const UINT_PTR kZoomSettleTimer = 5; // the zoomed image has stopped moving
-static const UINT kZoomSettleMs = 0;
 static const UINT_PTR kRevealTimer = 0x444F5649; // set on the Opus frame; unlikely to clash
 static const UINT kRevealMs = 50;
 static const DWORD kDwmNoTransitions = 3; // DWMWA_TRANSITIONS_FORCEDISABLED
@@ -1187,11 +1185,11 @@ struct D2dImage {
     }
 
     // Draws into 'dst' (the box after rotation). Call between Begin and End.
-    // With a device context, 'fast' selects bilinear sampling for a moving image;
-    // otherwise the GPU prefilters and uses high quality cubic filtering.
+    // With a device context, the GPU prefilters and uses high quality cubic
+    // filtering on every frame.
     // 'context' may be null, in which case the bilinear sampler is used.
     void Draw(void* target, void* context, const RECT& dst, int rotation,
-              SIZE screen, bool fast) const
+              SIZE screen) const
     {
         const float cx = (dst.left + dst.right) * 0.5f;
         const float cy = (dst.top + dst.bottom) * 0.5f;
@@ -1204,10 +1202,10 @@ struct D2dImage {
         const D2dMatrix turn = { c, s, -s, c,
                                  cx - c * cx + s * cy, cy - s * cx - c * cy };
         const float sx = w / width, sy = h / height;
-        const UINT32 mode = fast ? kD2dLinear : kD2dHighQualityCubic;
+        const UINT32 mode = kD2dHighQualityCubic;
         // Source pixels the filter needs beyond the visible ones.
-        const float padX = fast ? 1.0f : ceilf(2.0f * std::max(1.0f, 1.0f / sx)) + 2.0f;
-        const float padY = fast ? 1.0f : ceilf(2.0f * std::max(1.0f, 1.0f / sy)) + 2.0f;
+        const float padX = ceilf(2.0f * std::max(1.0f, 1.0f / sx)) + 2.0f;
+        const float padY = ceilf(2.0f * std::max(1.0f, 1.0f / sy)) + 2.0f;
         // The screen's opposite corners, relative to the turn's translation.
         const float ax = -turn.dx, ay = -turn.dy;
         const float bx = screen.cx - turn.dx, by = screen.cy - turn.dy;
@@ -3658,7 +3656,6 @@ struct Viewer {
     RECT view = {}; // the fitted image, client coordinates
     std::wstring toast; // short centered text
     bool zooming = false; // true while the button is held
-    bool zoomSettled = false; // at rest: draw the zoomed image in high quality
     bool unclipped = false; // the window region was lifted for zoom
     int panX = 0, panY = 0; // zoomed image offset in the window (never > 0)
 
@@ -4298,7 +4295,7 @@ static void Render(HWND hwnd, Viewer* v)
                 dst = { v->panX, v->panY, v->panX + zoomSize.cx, v->panY + zoomSize.cy };
             }
             s.frame.Draw(s.target.get(), s.context.get(), dst, v->shown->rotation,
-                         s.size, zooming && !v->zoomSettled);
+                         s.size);
             drawn = true;
         }
         if (!zooming && s.ui && !v->boxes.empty()) s.DrawUi();
@@ -4321,15 +4318,6 @@ static void Render(HWND hwnd, Viewer* v)
 
 // ================================================================ Fullscreen zoom
 
-// Switches to the fast pass and restarts the wait for the high quality one.
-static void UnsettleZoom(HWND hwnd, Viewer* v)
-{
-    v->zoomSettled = false;
-    // If no timer can be created, stay in high quality rather than stay soft.
-    if (!SetTimer(hwnd, kZoomSettleTimer, kZoomSettleMs, nullptr))
-        v->zoomSettled = true;
-}
-
 // Maps the cursor position in the window to the zoomed image offset.
 // force repaints even if the offset is unchanged (new zoom or new page).
 static void UpdateZoom(HWND hwnd, Viewer* v, POINT cursorClient, bool force = false)
@@ -4350,7 +4338,6 @@ static void UpdateZoom(HWND hwnd, Viewer* v, POINT cursorClient, bool force = fa
 
     const bool moved = px != v->panX || py != v->panY;
     if (force || moved) {
-        if (moved) UnsettleZoom(hwnd, v);
         v->panX = px;
         v->panY = py;
         Repaint(hwnd); // mouse moves coalesce into one paint
@@ -4361,8 +4348,6 @@ static void EndZoom(HWND hwnd, Viewer* v)
 {
     // Cleared first: ReleaseCapture sends WM_CAPTURECHANGED straight back to us.
     v->zooming = false;
-    v->zoomSettled = false;
-    KillTimer(hwnd, kZoomSettleTimer);
     v->panX = v->panY = 0;
     GetCursorPos(&v->last);
     if (GetCapture() == hwnd) ReleaseCapture();
@@ -4391,7 +4376,6 @@ static void BeginZoom(HWND hwnd, Viewer* v, POINT click)
     v->zooming = true;
     v->unclipped = true;
     SetCapture(hwnd);
-    UnsettleZoom(hwnd, v); // also covers a click that does not move the offset
     UpdateZoom(hwnd, v, ClientCursor(hwnd), true);
     ClipFrame(hwnd, v); // lifts the region
     UpdateWindow(hwnd);
@@ -4940,7 +4924,6 @@ static void Unload(HWND hwnd, Viewer* v)
 {
     KillTimer(hwnd, kAnimTimer);
     KillTimer(hwnd, kToastTimer);
-    KillTimer(hwnd, kZoomSettleTimer);
     v->toast.clear();
     v->seeking = false;
     EndZoom(hwnd, v); // also releases the mouse
@@ -5334,12 +5317,6 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             KillTimer(hwnd, kToastTimer);
             v->toast.clear();
             Redraw(hwnd);
-        } else if (wp == kZoomSettleTimer) {
-            KillTimer(hwnd, kZoomSettleTimer);
-            if (v->zooming) {
-                v->zoomSettled = true;
-                Repaint(hwnd);
-            }
         } else if (wp == kAnimTimer) {
             NextFrame(hwnd, v);
         } else if (wp == kTurnTimer) {
