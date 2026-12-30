@@ -73,6 +73,8 @@ static const UINT_PTR kCounterTimer = 1;
 static const UINT_PTR kAnimTimer = 2;
 static const UINT_PTR kToastTimer = 3;
 static const UINT_PTR kTurnTimer = 4; // Opus loaded nothing (end of the folder)
+static const UINT_PTR kZoomSettleTimer = 5; // the zoomed image has stopped moving
+static const UINT kZoomSettleMs = 80;
 static const UINT_PTR kRevealTimer = 0x444F5649; // set on the Opus frame; unlikely to clash
 static const UINT kRevealMs = 50;
 static const DWORD kDwmNoTransitions = 3; // DWMWA_TRANSITIONS_FORCEDISABLED
@@ -1054,6 +1056,8 @@ enum D2dSlot {
     kTargetDrawBitmap = 26,
     kTargetSetTransform = 30,
     kTargetSetAntialiasMode = 32,
+    kTargetPushClip = 45,
+    kTargetPopClip = 46,
     kTargetClear = 47,
     kTargetBeginDraw = 48,
     kTargetEndDraw = 49,
@@ -1068,7 +1072,7 @@ enum D2dSlot {
 static const UINT32 kDxgiBgra = 87; // DXGI_FORMAT_B8G8R8A8_UNORM
 static const UINT32 kD2dPremultiplied = 1, kD2dIgnoreAlpha = 3;
 static const UINT32 kD2dNearest = 0, kD2dLinear = 1;
-static const UINT32 kD2dCubic = 4; // D2D1_INTERPOLATION_MODE_CUBIC
+static const int kTileGutter = 64; // neighbor pixels repeated around each tile
 static const UINT32 kD2dHighQualityCubic = 5; // D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
 static const UINT32 kD2dSourceOver = 0; // D2D1_COMPOSITE_MODE_SOURCE_OVER
 static const UINT32 kD2dAliased = 1; // primitive edges only; no seams between tiles
@@ -1122,7 +1126,8 @@ static D2dPtr CreateD2dBitmap(void* target, int w, int h, UINT32 alphaMode)
 struct D2dImage {
     struct Tile {
         D2dPtr bitmap;
-        D2dRectU area;
+        D2dRectU area; // pixels held by the bitmap, including the gutter
+        D2dRectU core; // pixels this tile is responsible for drawing
     };
     std::vector<Tile> tiles;
     int width = 0, height = 0;
@@ -1142,19 +1147,28 @@ struct D2dImage {
         if (img.width <= 0 || img.height <= 0 || limit <= 0) return false;
         if (img.width != width || img.height != height) {
             Reset();
-            for (int y = 0; y < img.height; y += limit) {
-                for (int x = 0; x < img.width; x += limit) {
-                    const int w = std::min(limit, img.width - x);
-                    const int h = std::min(limit, img.height - y);
+            // Only an axis longer than one bitmap is split and needs a gutter.
+            const int gx = img.width > limit ? std::min(kTileGutter, limit / 4) : 0;
+            const int gy = img.height > limit ? std::min(kTileGutter, limit / 4) : 0;
+            const int stepX = limit - 2 * gx, stepY = limit - 2 * gy;
+            for (int y = 0; y < img.height; y += stepY) {
+                for (int x = 0; x < img.width; x += stepX) {
+                    const int right = std::min(img.width, x + stepX);
+                    const int bottom = std::min(img.height, y + stepY);
+                    const int x0 = std::max(0, x - gx), y0 = std::max(0, y - gy);
+                    const int w = std::min(img.width, right + gx) - x0;
+                    const int h = std::min(img.height, bottom + gy) - y0;
                     // Alpha is ignored: media pixels are always shown opaque.
                     D2dPtr bitmap = CreateD2dBitmap(target, w, h, kD2dIgnoreAlpha);
                     if (!bitmap) {
                         Reset();
                         return false;
                     }
-                    const D2dRectU area = { (UINT32)x, (UINT32)y,
-                                            (UINT32)(x + w), (UINT32)(y + h) };
-                    tiles.push_back({ std::move(bitmap), area });
+                    const D2dRectU area = { (UINT32)x0, (UINT32)y0,
+                                            (UINT32)(x0 + w), (UINT32)(y0 + h) };
+                    const D2dRectU core = { (UINT32)x, (UINT32)y,
+                                            (UINT32)right, (UINT32)bottom };
+                    tiles.push_back({ std::move(bitmap), area, core });
                 }
             }
             width = img.width;
@@ -1173,11 +1187,11 @@ struct D2dImage {
     }
 
     // Draws into 'dst' (the box after rotation). Call between Begin and End.
-    // With a device context the GPU prefilters when shrinking and uses cubic
-    // filtering when enlarging, both fitted and zoomed. 'context' may be null,
-    // in which case the bilinear sampler is used as a fallback.
+    // With a device context, 'fast' selects bilinear sampling for a moving image;
+    // otherwise the GPU prefilters and uses high quality cubic filtering.
+    // 'context' may be null, in which case the bilinear sampler is used.
     void Draw(void* target, void* context, const RECT& dst, int rotation,
-              SIZE screen, bool zooming) const
+              SIZE screen, bool fast) const
     {
         const float cx = (dst.left + dst.right) * 0.5f;
         const float cy = (dst.top + dst.bottom) * 0.5f;
@@ -1189,33 +1203,55 @@ struct D2dImage {
         const float s = rotation == 90 ? 1.0f : rotation == 270 ? -1.0f : 0.0f;
         const D2dMatrix turn = { c, s, -s, c,
                                  cx - c * cx + s * cy, cy - s * cx - c * cy };
-        if (context) {
-            const float sx = w / width, sy = h / height;
-            const UINT32 mode = zooming ? kD2dCubic : kD2dHighQualityCubic;
-            // Extra source pixels, so the filter never sees the cut edge on screen.
-            const float padX = ceilf(2.0f * std::max(1.0f, 1.0f / sx)) + 2.0f;
-            const float padY = ceilf(2.0f * std::max(1.0f, 1.0f / sy)) + 2.0f;
-            // The screen's opposite corners, relative to the turn's translation.
-            const float ax = -turn.dx, ay = -turn.dy;
-            const float bx = screen.cx - turn.dx, by = screen.cy - turn.dy;
-            for (const Tile& t : tiles) {
-                // Tile offset, then scale, then the turn about the center.
-                const float x = left + t.area.left * sx, y = top + t.area.top * sy;
+        const float sx = w / width, sy = h / height;
+        const UINT32 mode = fast ? kD2dLinear : kD2dHighQualityCubic;
+        // Source pixels the filter needs beyond the visible ones.
+        const float padX = fast ? 1.0f : ceilf(2.0f * std::max(1.0f, 1.0f / sx)) + 2.0f;
+        const float padY = fast ? 1.0f : ceilf(2.0f * std::max(1.0f, 1.0f / sy)) + 2.0f;
+        // The screen's opposite corners, relative to the turn's translation.
+        const float ax = -turn.dx, ay = -turn.dy;
+        const float bx = screen.cx - turn.dx, by = screen.cy - turn.dy;
+        const D2dMatrix identity = { 1, 0, 0, 1, 0, 0 };
+        const bool tiled = tiles.size() > 1;
+        for (const Tile& t : tiles) {
+            // The screen area this tile owns. Neighbors share exact edge values.
+            const float cl = left + (float)t.core.left * sx;
+            const float ct = top + (float)t.core.top * sy;
+            const float cr = left + (float)t.core.right * sx;
+            const float cb = top + (float)t.core.bottom * sy;
+            const float px0 = c * cl - s * ct + turn.dx, py0 = s * cl + c * ct + turn.dy;
+            const float px1 = c * cr - s * cb + turn.dx, py1 = s * cr + c * cb + turn.dy;
+            const D2dRectF clip = { std::min(px0, px1), std::min(py0, py1),
+                                    std::max(px0, px1), std::max(py0, py1) };
+            if (clip.right <= 0 || clip.bottom <= 0 ||
+                clip.left >= (float)screen.cx || clip.top >= (float)screen.cy)
+                continue; // off screen: no work at all
 
+            // Tile offset, then scale, then the turn about the center.
+            const float x = left + t.area.left * sx, y = top + t.area.top * sy;
+            const float tw = (float)(t.area.right - t.area.left);
+            const float th = (float)(t.area.bottom - t.area.top);
+            D2dRectF src = { 0, 0, tw, th };
+            if (context) {
                 // The screen mapped back into this tile's pixels.
                 const float u0 = (c * ax + s * ay - x) / sx;
                 const float u1 = (c * bx + s * by - x) / sx;
                 const float v0 = (c * ay - s * ax - y) / sy;
                 const float v1 = (c * by - s * bx - y) / sy;
-                const float tw = (float)(t.area.right - t.area.left);
-                const float th = (float)(t.area.bottom - t.area.top);
-                const D2dRectF src = {
+                src = {
                     std::max(0.0f, floorf(std::min(u0, u1)) - padX),
                     std::max(0.0f, floorf(std::min(v0, v1)) - padY),
                     std::min(tw, ceilf(std::max(u0, u1)) + padX),
                     std::min(th, ceilf(std::max(v0, v1)) + padY) };
                 if (src.left >= src.right || src.top >= src.bottom) continue;
+            }
 
+            // The clip keeps each gutter from drawing over the neighboring tile.
+            if (tiled) {
+                ComCall<void>(target, kTargetSetTransform, &identity);
+                ComCall<void>(target, kTargetPushClip, &clip, kD2dAliased);
+            }
+            if (context) {
                 // The offset is applied before the transform, so it is in tile pixels.
                 const D2dPoint2F offset = { src.left, src.top };
                 const D2dMatrix place = { c * sx, s * sx, -s * sy, c * sy,
@@ -1224,19 +1260,14 @@ struct D2dImage {
                 ComCall<void>(target, kTargetSetTransform, &place);
                 ComCall<void>(context, kCtxDrawImage, t.bitmap.get(),
                               &offset, &src, mode, kD2dSourceOver);
-            }
-        } else {
-            ComCall<void>(target, kTargetSetTransform, &turn);
-            for (const Tile& t : tiles) {
-                const D2dRectF to = { left + t.area.left * w / width,
-                                      top + t.area.top * h / height,
-                                      left + t.area.right * w / width,
-                                      top + t.area.bottom * h / height };
+            } else {
+                const D2dRectF to = { x, y, x + tw * sx, y + th * sy };
+                ComCall<void>(target, kTargetSetTransform, &turn);
                 ComCall<void>(target, kTargetDrawBitmap, t.bitmap.get(), &to, 1.0f,
                               kD2dLinear, (const D2dRectF*)nullptr);
             }
+            if (tiled) ComCall<void>(target, kTargetPopClip);
         }
-        const D2dMatrix identity = { 1, 0, 0, 1, 0, 0 };
         ComCall<void>(target, kTargetSetTransform, &identity);
     }
 };
@@ -3627,6 +3658,7 @@ struct Viewer {
     RECT view = {}; // the fitted image, client coordinates
     std::wstring toast; // short centered text
     bool zooming = false; // true while the button is held
+    bool zoomSettled = false; // at rest: draw the zoomed image in high quality
     bool unclipped = false; // the window region was lifted for zoom
     int panX = 0, panY = 0; // zoomed image offset in the window (never > 0)
 
@@ -4266,7 +4298,7 @@ static void Render(HWND hwnd, Viewer* v)
                 dst = { v->panX, v->panY, v->panX + zoomSize.cx, v->panY + zoomSize.cy };
             }
             s.frame.Draw(s.target.get(), s.context.get(), dst, v->shown->rotation,
-                         s.size, zooming);
+                         s.size, zooming && !v->zoomSettled);
             drawn = true;
         }
         if (!zooming && s.ui && !v->boxes.empty()) s.DrawUi();
@@ -4289,6 +4321,15 @@ static void Render(HWND hwnd, Viewer* v)
 
 // ================================================================ Fullscreen zoom
 
+// Switches to the fast pass and restarts the wait for the high quality one.
+static void UnsettleZoom(HWND hwnd, Viewer* v)
+{
+    v->zoomSettled = false;
+    // If no timer can be created, stay in high quality rather than stay soft.
+    if (!SetTimer(hwnd, kZoomSettleTimer, kZoomSettleMs, nullptr))
+        v->zoomSettled = true;
+}
+
 // Maps the cursor position in the window to the zoomed image offset.
 // force repaints even if the offset is unchanged (new zoom or new page).
 static void UpdateZoom(HWND hwnd, Viewer* v, POINT cursorClient, bool force = false)
@@ -4307,7 +4348,9 @@ static void UpdateZoom(HWND hwnd, Viewer* v, POINT cursorClient, bool force = fa
     const int px = pan(cursorClient.x, Width(screen), s.cx);
     const int py = pan(cursorClient.y, Height(screen), s.cy);
 
-    if (force || px != v->panX || py != v->panY) {
+    const bool moved = px != v->panX || py != v->panY;
+    if (force || moved) {
+        if (moved) UnsettleZoom(hwnd, v);
         v->panX = px;
         v->panY = py;
         Repaint(hwnd); // mouse moves coalesce into one paint
@@ -4318,6 +4361,8 @@ static void EndZoom(HWND hwnd, Viewer* v)
 {
     // Cleared first: ReleaseCapture sends WM_CAPTURECHANGED straight back to us.
     v->zooming = false;
+    v->zoomSettled = false;
+    KillTimer(hwnd, kZoomSettleTimer);
     v->panX = v->panY = 0;
     GetCursorPos(&v->last);
     if (GetCapture() == hwnd) ReleaseCapture();
@@ -4346,6 +4391,7 @@ static void BeginZoom(HWND hwnd, Viewer* v, POINT click)
     v->zooming = true;
     v->unclipped = true;
     SetCapture(hwnd);
+    UnsettleZoom(hwnd, v); // also covers a click that does not move the offset
     UpdateZoom(hwnd, v, ClientCursor(hwnd), true);
     ClipFrame(hwnd, v); // lifts the region
     UpdateWindow(hwnd);
@@ -4894,6 +4940,7 @@ static void Unload(HWND hwnd, Viewer* v)
 {
     KillTimer(hwnd, kAnimTimer);
     KillTimer(hwnd, kToastTimer);
+    KillTimer(hwnd, kZoomSettleTimer);
     v->toast.clear();
     v->seeking = false;
     EndZoom(hwnd, v); // also releases the mouse
@@ -5287,6 +5334,12 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             KillTimer(hwnd, kToastTimer);
             v->toast.clear();
             Redraw(hwnd);
+        } else if (wp == kZoomSettleTimer) {
+            KillTimer(hwnd, kZoomSettleTimer);
+            if (v->zooming) {
+                v->zoomSettled = true;
+                Repaint(hwnd);
+            }
         } else if (wp == kAnimTimer) {
             NextFrame(hwnd, v);
         } else if (wp == kTurnTimer) {
