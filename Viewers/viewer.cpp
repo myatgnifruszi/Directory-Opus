@@ -88,6 +88,13 @@ typedef std::shared_ptr<std::vector<BYTE>> Bytes;
 typedef std::atomic<bool> StopFlag;
 static const StopFlag kNever{ false }; // for work that is never cancelled
 
+// Identifies viewer content and message senders, so stale messages can be dropped.
+static uint32_t NextToken()
+{
+    static std::atomic<uint32_t> next{ 0 };
+    return ++next & 0x7FFFFFFF;
+}
+
 static int Width(const RECT& r) { return r.right - r.left; }
 static int Height(const RECT& r) { return r.bottom - r.top; }
 static bool SameName(const wchar_t* a, const wchar_t* b) { return lstrcmpiW(a, b) == 0; }
@@ -137,28 +144,112 @@ static HANDLE OpenShared(const wchar_t* path, DWORD flags)
                        nullptr, OPEN_EXISTING, flags, nullptr);
 }
 
+// ================================================================ DataSource
+
+// Positional reads, so no consumer depends on a shared file pointer.
+class DataSource {
+public:
+    virtual ~DataSource() = default;
+    virtual unsigned long long Size() const = 0;
+    // Bytes read; 0 = end, -1 = error.
+    virtual int ReadAt(unsigned long long offset, void* to, DWORD count) const = 0;
+    virtual Bytes Shared() const { return nullptr; } // memory sources only
+
+    bool ReadExact(unsigned long long offset, void* to, size_t count) const
+    {
+        BYTE* p = static_cast<BYTE*>(to);
+        while (count) {
+            const int got = ReadAt(offset, p,
+                                   (DWORD)std::min<size_t>(count, 64u * 1024 * 1024));
+            if (got <= 0) return false;
+            p += got;
+            offset += got;
+            count -= got;
+        }
+        return true;
+    }
+};
+typedef std::shared_ptr<DataSource> SourcePtr;
+
+class FileSource : public DataSource {
+    HANDLE file;
+public:
+    explicit FileSource(HANDLE f) : file(f) {}
+    FileSource(const FileSource&) = delete;
+    FileSource& operator=(const FileSource&) = delete;
+    ~FileSource() override { CloseHandle(file); }
+
+    unsigned long long Size() const override
+    {
+        LARGE_INTEGER size = {};
+        return GetFileSizeEx(file, &size) && size.QuadPart > 0 ? size.QuadPart : 0;
+    }
+    int ReadAt(unsigned long long offset, void* to, DWORD count) const override
+    {
+        OVERLAPPED at = {};
+        at.Offset = (DWORD)offset;
+        at.OffsetHigh = (DWORD)(offset >> 32);
+        DWORD got = 0;
+        if (!ReadFile(file, to, count, &got, &at))
+            return GetLastError() == ERROR_HANDLE_EOF ? 0 : -1;
+        return (int)got;
+    }
+};
+
+class MemorySource : public DataSource {
+    Bytes data;
+public:
+    explicit MemorySource(Bytes bytes) : data(std::move(bytes)) {}
+    unsigned long long Size() const override { return data->size(); }
+    Bytes Shared() const override { return data; }
+    int ReadAt(unsigned long long offset, void* to, DWORD count) const override
+    {
+        if (offset >= data->size()) return 0;
+        const size_t n = std::min<size_t>(count, data->size() - (size_t)offset);
+        memcpy(to, data->data() + (size_t)offset, n);
+        return (int)n;
+    }
+};
+
+// Takes ownership of the handle.
+static SourcePtr AdoptFile(HANDLE file)
+{
+    if (file == INVALID_HANDLE_VALUE) return nullptr;
+    return std::make_shared<FileSource>(file);
+}
+
+static SourcePtr OpenFileSource(const wchar_t* path)
+{
+    return AdoptFile(OpenShared(path, FILE_ATTRIBUTE_NORMAL));
+}
+
+static SourcePtr MemorySourceOf(Bytes bytes)
+{
+    if (!bytes || bytes->empty()) return nullptr;
+    return std::make_shared<MemorySource>(std::move(bytes));
+}
+
+// Contiguous bytes, for Skia, libturbojpeg, libjxl and psd_sdk.
+static Bytes ReadAll(const SourcePtr& source)
+{
+    if (!source) return nullptr;
+    if (Bytes shared = source->Shared()) return shared;
+    const unsigned long long size = source->Size();
+    if (!size || size > SIZE_MAX) return nullptr;
+    auto data = std::make_shared<std::vector<BYTE>>((size_t)size);
+    if (!source->ReadExact(0, data->data(), data->size())) return nullptr;
+    return data;
+}
+
 // Reads up to 'limit' bytes from the start of a file.
-// Returns the total file size, or 0 on failure. The file is closed again at once.
+// Returns the total file size, or 0 on failure.
 static long long ReadStart(const wchar_t* path, std::vector<BYTE>& data, size_t limit)
 {
-    HANDLE file = OpenShared(path, FILE_FLAG_SEQUENTIAL_SCAN);
-    if (file == INVALID_HANDLE_VALUE) return 0;
-    std::unique_ptr<void, BOOL (WINAPI*)(HANDLE)> guard(file, CloseHandle);
-
-    LARGE_INTEGER size = {};
-    if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0) return 0;
-    // Unsigned comparison: (long long)SIZE_MAX would be -1.
-    const size_t count =
-        (size_t)std::min<unsigned long long>((unsigned long long)size.QuadPart, limit);
-    data.resize(count);
-    // ReadFile takes a 32-bit length, so read in blocks.
-    for (size_t done = 0; done < count;) {
-        const DWORD want = (DWORD)std::min<size_t>(count - done, 64u * 1024 * 1024);
-        DWORD got = 0;
-        if (!ReadFile(file, data.data() + done, want, &got, nullptr) || !got) return 0;
-        done += got;
-    }
-    return size.QuadPart;
+    const SourcePtr source = OpenFileSource(path);
+    const unsigned long long size = source ? source->Size() : 0;
+    if (!size) return 0;
+    data.resize((size_t)std::min<unsigned long long>(size, limit));
+    return source->ReadExact(0, data.data(), data.size()) ? (long long)size : 0;
 }
 
 // ================================================================ Libraries
@@ -195,6 +286,92 @@ static void Bind(HMODULE dll, T& fn, const char* name)
              : nullptr;
 }
 
+enum class Lib { AvUtil, SwResample, AvCodec, AvFormat, SwScale, Skia, TurboJpeg, Jxl,
+                 Pdfium, Psd, SevenZip, D2d, Dwm, OleAut, Count };
+
+// The only owner of library handles. Loads each once; never unloads.
+class CodecRegistry {
+    struct Guard {
+        SRWLOCK& lock;
+        explicit Guard(SRWLOCK& l) : lock(l) { AcquireSRWLockExclusive(&lock); }
+        ~Guard() { ReleaseSRWLockExclusive(&lock); }
+    };
+    SRWLOCK lock = SRWLOCK_INIT;
+    HMODULE modules[(int)Lib::Count] = {};
+    bool tried[(int)Lib::Count] = {};
+
+    static HMODULE System(const wchar_t* name)
+    {
+        return LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+
+    // The FFmpeg DLL names carry the major version of the headers, so the ABI matches.
+    static HMODULE Versioned(const wchar_t* base, int major)
+    {
+        const std::wstring name = base + std::to_wstring(major) + L".dll";
+        return LoadLocal(name.c_str());
+    }
+
+    HMODULE Locked(Lib id)
+    {
+        const int i = (int)id;
+        if (tried[i]) return modules[i];
+        HMODULE m = nullptr;
+        switch (id) {
+        case Lib::AvUtil:
+            m = Versioned(L"avutil-", LIBAVUTIL_VERSION_MAJOR); break;
+        case Lib::SwResample:
+            Locked(Lib::AvUtil);
+            m = Versioned(L"swresample-", LIBSWRESAMPLE_VERSION_MAJOR); break;
+        case Lib::AvCodec:
+            Locked(Lib::SwResample);
+            m = Versioned(L"avcodec-", LIBAVCODEC_VERSION_MAJOR); break;
+        case Lib::AvFormat:
+            Locked(Lib::AvCodec);
+            m = Versioned(L"avformat-", LIBAVFORMAT_VERSION_MAJOR); break;
+        case Lib::SwScale:
+            Locked(Lib::AvUtil);
+            m = Versioned(L"swscale-", LIBSWSCALE_VERSION_MAJOR); break;
+        case Lib::Skia:
+            m = LoadAnyLocal({ L"sk4d.dll" }, "sk4d_codec_make_without_copy"); break;
+        case Lib::TurboJpeg:
+            m = LoadAnyLocal({ L"libturbojpeg.dll", L"libjpeg-8.dll" },
+                             "tjInitDecompress"); break;
+        case Lib::Jxl:
+            m = LoadAnyLocal({ L"jxl.dll", L"libjxl.dll" }, "JxlDecoderCreate"); break;
+        case Lib::Pdfium:
+            m = LoadAnyLocal({ L"pdfium.dll" }, "FPDF_LoadCustomDocument"); break;
+        case Lib::Psd:
+            m = LoadAnyLocal({ L"psd_sdk.dll" }, "psd_open"); break;
+        case Lib::SevenZip:
+            m = LoadAnyLocal({ L"7z.dll" }, "CreateObject"); break;
+        case Lib::D2d: m = System(L"d2d1.dll"); break;
+        case Lib::Dwm: m = System(L"dwmapi.dll"); break;
+        case Lib::OleAut: m = System(L"oleaut32.dll"); break;
+        case Lib::Count: break;
+        }
+        modules[i] = m;
+        tried[i] = true;
+        return m;
+    }
+
+public:
+    HMODULE Module(Lib id)
+    {
+        Guard guard(lock);
+        return Locked(id);
+    }
+
+    template <class T>
+    void Bind(Lib id, T& fn, const char* name) { ::Bind(Module(id), fn, name); }
+};
+
+static CodecRegistry& Registry()
+{
+    static CodecRegistry registry;
+    return registry;
+}
+
 // ================================================================ FFmpeg libraries
 
 #define FFMPEG_FUNCTIONS(X) \
@@ -224,21 +401,14 @@ struct Ffmpeg {
 #undef FF_DECLARE
     bool ok = false;
 
-    // The DLL names carry the major version of the headers, so the ABI always matches.
-    static HMODULE Load(const wchar_t* base, int major)
-    {
-        const std::wstring name = base + std::to_wstring(major) + L".dll";
-        return LoadLocal(name.c_str());
-    }
-
     Ffmpeg()
     {
-        // Dependencies first.
-        HMODULE util = Load(L"avutil-", LIBAVUTIL_VERSION_MAJOR);
-        HMODULE resample = Load(L"swresample-", LIBSWRESAMPLE_VERSION_MAJOR);
-        HMODULE codec = Load(L"avcodec-", LIBAVCODEC_VERSION_MAJOR);
-        HMODULE format = Load(L"avformat-", LIBAVFORMAT_VERSION_MAJOR);
-        HMODULE scale = Load(L"swscale-", LIBSWSCALE_VERSION_MAJOR);
+        CodecRegistry& r = Registry();
+        const HMODULE util = r.Module(Lib::AvUtil);
+        const HMODULE resample = r.Module(Lib::SwResample);
+        const HMODULE codec = r.Module(Lib::AvCodec);
+        const HMODULE format = r.Module(Lib::AvFormat);
+        const HMODULE scale = r.Module(Lib::SwScale);
         ok = true;
 #define FF_BIND(dll, name) Bind(dll, this->name, #name); ok = ok && this->name;
         FFMPEG_FUNCTIONS(FF_BIND)
@@ -310,7 +480,7 @@ struct Skia {
 
     Skia()
     {
-        HMODULE dll = LoadAnyLocal({ L"sk4d.dll" }, "sk4d_codec_make_without_copy");
+        const HMODULE dll = Registry().Module(Lib::Skia);
         Bind(dll, codecOpen, "sk4d_codec_make_without_copy");
         Bind(dll, codecClose, "sk4d_codec_destroy");
         Bind(dll, codecSize, "sk4d_codec_get_dimensions");
@@ -337,7 +507,6 @@ struct JxlInfo {
     uint32_t xsize, ysize;
     uint8_t rest[1024];
 };
-typedef int (*JxlRunner)(void*, void*, void*, void*, uint32_t, uint32_t);
 
 struct Codecs {
     void* (*tjInit)();
@@ -350,33 +519,26 @@ struct Codecs {
     void* (*jxlCreate)(const void*);
     void (*jxlDestroy)(void*);
     int (*jxlSubscribe)(void*, int);
-    int (*jxlSetRunner)(void*, JxlRunner, void*);
     int (*jxlSetInput)(void*, const uint8_t*, size_t);
     void (*jxlCloseInput)(void*);
     int (*jxlProcess)(void*);
     int (*jxlGetInfo)(const void*, JxlInfo*);
     int (*jxlOutSize)(const void*, const JxlFormat*, size_t*);
     int (*jxlSetOut)(void*, const JxlFormat*, void*, size_t);
-    JxlRunner jxlRunner;
-    void* (*jxlRunnerCreate)(const void*, size_t);
-    void (*jxlRunnerDestroy)(void*);
-    size_t (*jxlThreads)();
 
     Codecs()
     {
-        HMODULE jpeg = LoadAnyLocal({ L"libturbojpeg.dll", L"libjpeg-8.dll" },
-                                    "tjInitDecompress");
+        const HMODULE jpeg = Registry().Module(Lib::TurboJpeg);
         Bind(jpeg, tjInit, "tjInitDecompress");
         Bind(jpeg, tjHeader, "tjDecompressHeader3");
         Bind(jpeg, tjDecode, "tjDecompress2");
         Bind(jpeg, tjErrorCode, "tjGetErrorCode");
         Bind(jpeg, tjDestroy, "tjDestroy");
 
-        HMODULE jxl = LoadAnyLocal({ L"jxl.dll", L"libjxl.dll" }, "JxlDecoderCreate");
+        const HMODULE jxl = Registry().Module(Lib::Jxl);
         Bind(jxl, jxlCreate, "JxlDecoderCreate");
         Bind(jxl, jxlDestroy, "JxlDecoderDestroy");
         Bind(jxl, jxlSubscribe, "JxlDecoderSubscribeEvents");
-        Bind(jxl, jxlSetRunner, "JxlDecoderSetParallelRunner");
         Bind(jxl, jxlSetInput, "JxlDecoderSetInput");
         Bind(jxl, jxlCloseInput, "JxlDecoderCloseInput");
         Bind(jxl, jxlProcess, "JxlDecoderProcessInput");
@@ -384,12 +546,6 @@ struct Codecs {
         Bind(jxl, jxlOutSize, "JxlDecoderImageOutBufferSize");
         Bind(jxl, jxlSetOut, "JxlDecoderSetImageOutBuffer");
 
-        HMODULE threads = LoadAnyLocal({ L"jxl_threads.dll", L"libjxl_threads.dll" },
-                                       "JxlThreadParallelRunner");
-        Bind(threads, jxlRunner, "JxlThreadParallelRunner");
-        Bind(threads, jxlRunnerCreate, "JxlThreadParallelRunnerCreate");
-        Bind(threads, jxlRunnerDestroy, "JxlThreadParallelRunnerDestroy");
-        Bind(threads, jxlThreads, "JxlThreadParallelRunnerDefaultNumWorkerThreads");
     }
 
     // Everything needed to read a JPEG XL header.
@@ -408,9 +564,11 @@ static const Codecs& GetCodecs()
 
 // ================================================================ Images
 
+static const long long kMaxPixels = 1LL << 28; // 1 GiB of BGRA
+
 static bool SizeAllowed(long long w, long long h)
 {
-    return w > 0 && h > 0;
+    return w > 0 && h > 0 && w <= kMaxPixels / h;
 }
 
 struct Image {
@@ -420,9 +578,9 @@ struct Image {
     bool Allocate(long long w, long long h)
     {
         if (!SizeAllowed(w, h)) return false;
+        pixels.resize((size_t)(w * h) * 4); // may throw: keep the old size until done
         width = (int)w;
         height = (int)h;
-        pixels.resize((size_t)(w * h) * 4);
         return true;
     }
 };
@@ -519,7 +677,7 @@ struct Pdfium {
 
     Pdfium()
     {
-        HMODULE dll = LoadAnyLocal({ L"pdfium.dll" }, "FPDF_LoadCustomDocument");
+        const HMODULE dll = Registry().Module(Lib::Pdfium);
         Bind(dll, init, "FPDF_InitLibrary");
         Bind(dll, load, "FPDF_LoadCustomDocument");
         Bind(dll, close, "FPDF_CloseDocument");
@@ -550,11 +708,9 @@ static CRITICAL_SECTION& PdfMutex()
     return mutex.cs;
 }
 
-// One open PDF, read from a file or from memory. A file is read on demand and may
-// still be renamed or deleted.
+// One open PDF over any DataSource.
 struct PdfDocument {
-    HANDLE file = INVALID_HANDLE_VALUE;
-    Bytes data; // used when opened from memory
+    SourcePtr source;
     PdfFileAccess access = {};
     void* doc = nullptr;
     int pages = 0;
@@ -569,47 +725,25 @@ struct PdfDocument {
             Lock lock(PdfMutex());
             GetPdfium().close(doc);
         }
-        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
     }
 
     static int ReadBlock(void* param, unsigned long position, unsigned char* buffer,
                          unsigned long size)
     {
-        OVERLAPPED at = {};
-        at.Offset = position;
-        DWORD got = 0;
-        return ReadFile(static_cast<HANDLE>(param), buffer, size, &got, &at) && got == size;
-    }
-
-    static int ReadMemory(void* param, unsigned long position, unsigned char* buffer,
-                          unsigned long size)
-    {
-        const std::vector<BYTE>& bytes = *static_cast<const std::vector<BYTE>*>(param);
-        if (position > bytes.size() || size > bytes.size() - position) return 0;
-        memcpy(buffer, bytes.data() + position, size);
-        return 1;
+        return static_cast<DataSource*>(param)->ReadExact(position, buffer, size);
     }
 
     // Fails for damaged and password-protected files.
-    bool Open(const wchar_t* path)
-    {
-        if (!GetPdfium().ok) return false;
-        file = OpenShared(path, FILE_FLAG_RANDOM_ACCESS);
-        if (file == INVALID_HANDLE_VALUE) return false;
-        LARGE_INTEGER size = {};
-        if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 || size.QuadPart > 0xFFFFFFFFLL)
-            return false;
-        access = { (unsigned long)size.QuadPart, ReadBlock, file };
-        return LoadDocument();
-    }
+    bool Open(const wchar_t* path) { return OpenSource(OpenFileSource(path)); }
+    bool OpenMemory(Bytes bytes) { return OpenSource(MemorySourceOf(std::move(bytes))); }
 
-    bool OpenMemory(Bytes bytes)
+    bool OpenSource(SourcePtr from)
     {
-        if (!GetPdfium().ok || !bytes || bytes->empty() ||
-            (unsigned long long)bytes->size() > 0xFFFFFFFFULL)
-            return false;
-        data = std::move(bytes);
-        access = { (unsigned long)data->size(), ReadMemory, data.get() };
+        if (!GetPdfium().ok || !from) return false;
+        const unsigned long long size = from->Size();
+        if (!size || size > 0xFFFFFFFFULL) return false;
+        source = std::move(from);
+        access = { (unsigned long)size, ReadBlock, source.get() };
         return LoadDocument();
     }
 
@@ -637,7 +771,8 @@ struct PdfDocument {
         if (!(w > 0 && h > 0)) return {};
         const double sx = box.cx / w, sy = box.cy / h;
         const double wanted = cover ? std::max(sx, sy) : std::min(sx, sy);
-        return Scaled(w, h, wanted);
+        // Extreme page shapes would otherwise ask for gigabytes.
+        return Scaled(w, h, std::min(wanted, sqrt(0.99 * kMaxPixels / (w * h))));
     }
 
     // Renders a page on white at exactly the given size.
@@ -672,113 +807,11 @@ static uint32_t Be32(const BYTE* p)
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | (p[2] << 8) | p[3];
 }
 
-// ---------------------------------------------------------------- WIC fallback
-// Windows' own codecs, used when sk4d.dll is missing or reports failure. No WIC
-// headers or ole32 import needed. Methods are called by COM vtable slot.
-
-struct WicRelease {
-    void operator()(void* object) const
-    {
-        typedef ULONG (__stdcall* Fn)(void*);
-        reinterpret_cast<Fn>((*static_cast<void***>(object))[2])(object);
-    }
-};
-typedef std::unique_ptr<void, WicRelease> WicPtr;
-
-template <class... A>
-static HRESULT WicCall(void* object, int slot, A... args)
-{
-    typedef HRESULT (__stdcall* Fn)(void*, A...);
-    return reinterpret_cast<Fn>((*static_cast<void***>(object))[slot])(object, args...);
-}
-
-struct ComApi {
-    HRESULT (WINAPI* initialize)(void*, DWORD) = nullptr;
-    void (WINAPI* uninitialize)() = nullptr;
-    HRESULT (WINAPI* create)(const GUID*, void*, DWORD, const GUID*, void**) = nullptr;
-
-    ComApi()
-    {
-        HMODULE dll = LoadLibraryExW(L"ole32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        Bind(dll, initialize, "CoInitializeEx");
-        Bind(dll, uninitialize, "CoUninitialize");
-        Bind(dll, create, "CoCreateInstance");
-    }
-    bool Ready() const { return initialize && uninitialize && create; }
-};
-
-// Joins COM on this thread (the animation worker has not) and leaves again.
-struct ComScope {
-    const ComApi& api;
-    const HRESULT result;
-    explicit ComScope(const ComApi& a)
-        : api(a), result(a.initialize(nullptr, 0 /* multithreaded */)) {}
-    ~ComScope() { if (SUCCEEDED(result)) api.uninitialize(); }
-    bool Usable() const { return SUCCEEDED(result) || result == RPC_E_CHANGED_MODE; }
-};
-
 // True if a BGRA buffer of this size can be addressed.
 static bool PixelsFit(long long w, long long h)
 {
     return w > 0 && h > 0 &&
            (unsigned long long)w <= (SIZE_MAX / 4) / (unsigned long long)h;
-}
-
-// First frame as BGRA with straight alpha.
-static bool DecodeWic(const BYTE* data, size_t size, Image& img)
-{
-    static const GUID clsidFactory =
-        { 0xcacaf262, 0x9370, 0x4615, { 0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a } };
-    static const GUID iidFactory =
-        { 0xec5ec8a9, 0xc395, 0x4314, { 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70 } };
-    static const GUID bgra =
-        { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0f } };
-
-    if (!data || !size || (unsigned long long)size > 0xFFFFFFFFULL) return false;
-    static const ComApi com;
-    if (!com.Ready()) return false;
-    const ComScope scope(com); // declared first, so it outlives every object below
-    if (!scope.Usable()) return false;
-
-    void* raw = nullptr;
-    if (FAILED(com.create(&clsidFactory, nullptr, 1 /* in-process */,
-                          &iidFactory, &raw)) || !raw)
-        return false;
-    const WicPtr factory(raw);
-
-    raw = nullptr;
-    if (FAILED(WicCall(factory.get(), 14 /* CreateStream */, &raw)) || !raw) return false;
-    const WicPtr stream(raw);
-    if (FAILED(WicCall(stream.get(), 16 /* InitializeFromMemory */,
-                       const_cast<BYTE*>(data), (DWORD)size)))
-        return false;
-
-    raw = nullptr;
-    if (FAILED(WicCall(factory.get(), 4 /* CreateDecoderFromStream */, stream.get(),
-                       static_cast<const GUID*>(nullptr), (DWORD)0, &raw)) || !raw)
-        return false;
-    const WicPtr decoder(raw);
-
-    raw = nullptr;
-    if (FAILED(WicCall(decoder.get(), 13 /* GetFrame */, (UINT)0, &raw)) || !raw)
-        return false;
-    const WicPtr frame(raw);
-
-    raw = nullptr;
-    if (FAILED(WicCall(factory.get(), 10 /* CreateFormatConverter */, &raw)) || !raw)
-        return false;
-    const WicPtr converter(raw);
-    if (FAILED(WicCall(converter.get(), 8 /* Initialize */, frame.get(), &bgra,
-                       (int)0, static_cast<void*>(nullptr), 0.0, (int)0)))
-        return false;
-
-    UINT w = 0, h = 0;
-    if (FAILED(WicCall(converter.get(), 3 /* GetSize */, &w, &h)) || !PixelsFit(w, h) ||
-        (unsigned long long)w * h > 0xFFFFFFFFULL / 4 || !img.Allocate(w, h))
-        return false;
-    return SUCCEEDED(WicCall(converter.get(), 7 /* CopyPixels */,
-                             static_cast<const void*>(nullptr), (UINT)(w * 4),
-                             (UINT)img.pixels.size(), img.pixels.data()));
 }
 
 static bool DecodeSkia(const BYTE* data, size_t size, Image& img)
@@ -795,10 +828,10 @@ static bool DecodeSkia(const BYTE* data, size_t size, Image& img)
                           kSkiaBgra, kSkiaUnpremul, nullptr);
 }
 
-// Decodes the first (or only) image to BGRA with straight alpha: Skia, then WIC.
+// Decodes the first (or only) image to BGRA with straight alpha.
 static bool DecodeStill(const BYTE* data, size_t size, Image& img)
 {
-    return DecodeSkia(data, size, img) || DecodeWic(data, size, img);
+    return DecodeSkia(data, size, img);
 }
 
 enum Dispose { kKeep, kClear, kRestore }; // what happens to a frame before the next one
@@ -1215,8 +1248,7 @@ static D2dPtr CreateD2dFactory()
     typedef HRESULT (WINAPI* CreateFn)(int, REFIID, const void*, void**);
     static const CreateFn create = [] {
         CreateFn fn;
-        Bind(LoadLibraryExW(L"d2d1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32),
-             fn, "D2D1CreateFactory");
+        Registry().Bind(Lib::D2d, fn, "D2D1CreateFactory");
         return fn;
     }();
     static const GUID iid = // ID2D1Factory
@@ -1560,7 +1592,7 @@ struct PsdApi {
 
     PsdApi()
     {
-        HMODULE dll = LoadAnyLocal({ L"psd_sdk.dll" }, "psd_open");
+        const HMODULE dll = Registry().Module(Lib::Psd);
         Bind(dll, open, "psd_open");
         Bind(dll, close, "psd_close");
         Bind(dll, info, "psd_get_info");
@@ -1831,12 +1863,8 @@ struct PsdDocument {
         (void)screen; // full resolution is kept for GPU scaling and zoom
         const PsdApi& api = GetPsd();
         if (!api.ok) return false;
-        if (!data) {
-            data = std::make_shared<std::vector<BYTE>>();
-            const long long total = ReadStart(path, *data, SIZE_MAX);
-            if (total <= 0 || (unsigned long long)total != data->size()) return false;
-        }
-        if (data->empty()) return false;
+        if (!data) data = ReadAll(OpenFileSource(path));
+        if (!data || data->empty()) return false;
         handle = api.open(data->data(), data->size());
         PsdInfo info = {};
         if (!handle || !api.info(handle, &info) ||
@@ -2374,29 +2402,43 @@ static bool IsJxlData(const BYTE* d)
     return (d[0] == 0xFF && d[1] == 0x0A) || memcmp(d, "\0\0\0\x0CJXL ", 8) == 0;
 }
 
+// One owner per format: libturbojpeg = JPEG, libjxl = JPEG XL, Skia = PNG, GIF, WebP.
+enum class Format { Unknown, Jpeg, Png, Gif, Webp, Jxl };
+
+static Format Sniff(const BYTE* d, size_t size)
+{
+    if (size < 12) return Format::Unknown;
+    if (d[0] == 0xFF && d[1] == 0xD8) return Format::Jpeg;
+    if (memcmp(d, "\x89PNG", 4) == 0) return Format::Png;
+    if (memcmp(d, "GIF8", 4) == 0) return Format::Gif;
+    if (memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0) return Format::Webp;
+    if (IsJxlData(d)) return Format::Jxl;
+    return Format::Unknown;
+}
+
 static bool Decode(const Bytes& bytes, Picture& pic, SIZE screen, const StopFlag& stop)
 {
     const std::vector<BYTE>& data = *bytes;
-    if (stop || data.size() < 12) return false;
+    if (stop) return false;
     const BYTE* d = data.data();
-    if (d[0] == 0xFF && d[1] == 0xD8)
-        return DecodeJpeg(data, pic.full, screen, pic.source);
-
     bool ok = false;
-    const bool webp = memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0;
-    if (webp || memcmp(d, "GIF8", 4) == 0) {
+    switch (Sniff(d, data.size())) {
+    case Format::Jpeg:
+        return DecodeJpeg(data, pic.full, screen, pic.source);
+    case Format::Gif:
+    case Format::Webp:
         ok = DecodeGifOrWebp(bytes, pic, stop); // flattens each frame itself
-    } else {
-        if (memcmp(d, "\x89PNG", 4) == 0) {
-            ok = DecodeStill(d, data.size(), pic.full);
-        } else if (IsJxlData(d)) {
-            ok = DecodeJxl(data, pic.full);
-            if (!ok) { // try Skia, after freeing any partial buffer
-                pic.full = Image();
-                ok = DecodeStill(d, data.size(), pic.full);
-            }
-        }
+        break;
+    case Format::Png:
+        ok = DecodeStill(d, data.size(), pic.full);
         if (ok) FlattenAlpha(pic.full);
+        break;
+    case Format::Jxl:
+        ok = DecodeJxl(data, pic.full);
+        if (ok) FlattenAlpha(pic.full);
+        break;
+    case Format::Unknown:
+        return false;
     }
     if (ok) pic.source = { pic.full.width, pic.full.height };
     return ok;
@@ -2470,24 +2512,26 @@ struct ComObject : I {
     }
 };
 
-struct FileStream : ComObject<IInStream_> {
-    HANDLE file;
-    explicit FileStream(const wchar_t* path) : file(OpenShared(path, 0)) {}
-    ~FileStream() override { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); }
+struct SourceStream : ComObject<IInStream_> {
+    SourcePtr source;
+    unsigned long long at = 0;
+    explicit SourceStream(SourcePtr s) : source(std::move(s)) {}
     bool Supports(REFIID iid) override { return iid == IID_InStream_ || iid == IID_SeqInStream; }
     STDMETHODIMP Read(void* data, UINT32 size, UINT32* processed) override
     {
-        DWORD got = 0;
-        BOOL ok = ReadFile(file, data, size, &got, nullptr);
-        if (processed) *processed = got;
-        return ok ? S_OK : E_FAIL;
+        const int got = source->ReadAt(at, data, size);
+        if (processed) *processed = got > 0 ? (UINT32)got : 0;
+        if (got < 0) return E_FAIL;
+        at += got;
+        return S_OK;
     }
     STDMETHODIMP Seek(INT64 offset, UINT32 origin, UINT64* position) override
     {
-        LARGE_INTEGER move, result;
-        move.QuadPart = offset;
-        if (!SetFilePointerEx(file, move, &result, origin)) return E_FAIL;
-        if (position) *position = result.QuadPart;
+        if (origin > 2) return E_INVALIDARG;
+        const INT64 base = origin == 0 ? 0 : origin == 1 ? (INT64)at : (INT64)source->Size();
+        if (base + offset < 0) return E_FAIL;
+        at = (unsigned long long)(base + offset);
+        if (position) *position = at;
         return S_OK;
     }
 };
@@ -2523,6 +2567,29 @@ struct ExtractCallback : ComObject<IExtractCallback_> {
 
 typedef HRESULT(WINAPI* CreateObjectFn)(const GUID*, const GUID*, void**);
 
+static CreateObjectFn GetSevenZip()
+{
+    static const CreateObjectFn create = [] {
+        CreateObjectFn fn;
+        Registry().Bind(Lib::SevenZip, fn, "CreateObject");
+        return fn;
+    }();
+    return create;
+}
+
+// 7-Zip returns only plain values and BSTRs, so ole32's PropVariantClear is not needed.
+static void ClearVariant(PROPVARIANT& value)
+{
+    typedef void (WINAPI* FreeFn)(BSTR);
+    static const FreeFn release = [] {
+        FreeFn fn;
+        Registry().Bind(Lib::OleAut, fn, "SysFreeString");
+        return fn;
+    }();
+    if (value.vt == VT_BSTR && value.bstrVal && release) release(value.bstrVal);
+    value = PROPVARIANT{};
+}
+
 struct Entry {
     UINT32 index;
     std::wstring name;
@@ -2539,10 +2606,6 @@ static bool IsArchivePage(const wchar_t* name)
            (IsPsd(name) && GetPsd().ok) || (IsMedia(name) && GetFfmpeg().ok);
 }
 
-static size_t EntryLimit(const wchar_t*)
-{
-    return SIZE_MAX;
-}
 
 struct Archive {
     IInArchive_* handler = nullptr;
@@ -2559,14 +2622,11 @@ struct Archive {
         }
     }
 
-    bool Open(const wchar_t* path)
+    // Workers pass list = false: listing would initialise unrelated libraries.
+    bool Open(const wchar_t* path, bool list = true)
     {
         if (!IsZip(path)) return false;
-        static const CreateObjectFn create = [] {
-            CreateObjectFn fn;
-            Bind(LoadLocal(L"7z.dll"), fn, "CreateObject"); // codec\ only
-            return fn;
-        }();
+        const CreateObjectFn create = GetSevenZip();
         if (!create) return false;
 
         const GUID clsid = { 0x23170f69, 0x40c1, 0x278a,
@@ -2574,12 +2634,14 @@ struct Archive {
         if (create(&clsid, &IID_InArchive_, reinterpret_cast<void**>(&handler)) != S_OK)
             return false;
 
-        FileStream* stream = new FileStream(path);
+        SourcePtr source = OpenFileSource(path);
+        if (!source) return false;
+        SourceStream* stream = new SourceStream(std::move(source));
         const UINT64 maxCheck = 1 << 23;
-        const bool ok = stream->file != INVALID_HANDLE_VALUE &&
-                        handler->Open(stream, &maxCheck, nullptr) == S_OK;
+        const bool ok = handler->Open(stream, &maxCheck, nullptr) == S_OK;
         stream->Release();
         if (!ok) return false;
+        if (!list) return true;
 
         UINT32 count = 0;
         handler->GetNumberOfItems(&count);
@@ -2593,9 +2655,9 @@ struct Archive {
                 !wcsstr(name.bstrVal, L"__MACOSX") && IsArchivePage(name.bstrVal))
                 pages.push_back({ i, name.bstrVal,
                                   size.vt == VT_UI8 ? size.uhVal.QuadPart : 0 });
-            PropVariantClear(&name);
-            PropVariantClear(&isDir);
-            PropVariantClear(&size);
+            ClearVariant(name);
+            ClearVariant(isDir);
+            ClearVariant(size);
         }
         std::sort(pages.begin(), pages.end(), [](const Entry& a, const Entry& b) {
             return NaturalLess(a.name, b.name);
@@ -2644,6 +2706,13 @@ static bool ExtractEntry(Archive& archive, const Entry& entry, size_t limit,
 }
 
 // ================================================================ Archive entry to file
+
+static Bytes ReadArchiveEntry(Archive& archive, const Entry& entry)
+{
+    auto data = std::make_shared<std::vector<BYTE>>();
+    if (!ExtractEntry(archive, entry, SIZE_MAX, *data)) return nullptr;
+    return data;
+}
 
 struct FileWriter : ComObject<ISeqOutStream> {
     HANDLE file;
@@ -2705,7 +2774,7 @@ static HANDLE ExtractToTemp(const wchar_t* zip, UINT32 index, const StopFlag& st
 
     bool ok = false;
     Archive archive; // its own instance: 7-Zip handlers must not be shared by threads
-    if (archive.Open(zip)) {
+    if (archive.Open(zip, false)) {
         FileExtractor* callback = new FileExtractor(index, file, stop);
         ok = archive.handler->Extract(&index, 1, 0, callback) == S_OK && callback->ok;
         callback->Release();
@@ -2830,6 +2899,7 @@ struct Session {
     bool dirty = false; // guarded by cs
     HWND notify = nullptr;
     StopFlag stop{ false };
+    const uint32_t token = NextToken();
 
     Session()
     {
@@ -2908,16 +2978,8 @@ struct Session {
     // The encoded bytes of an image or an embedded document; null on failure.
     Bytes Read(size_t page)
     {
-        auto data = std::make_shared<std::vector<BYTE>>();
-        if (archive.pages.empty()) {
-            const long long total = ReadStart(path.c_str(), *data, SIZE_MAX);
-            if (total <= 0 || (unsigned long long)total != data->size()) return nullptr;
-        } else {
-            const Entry& e = archive.pages[page];
-            if (!ExtractEntry(archive, e, EntryLimit(e.name.c_str()), *data))
-                return nullptr;
-        }
-        return data;
+        if (archive.pages.empty()) return ReadAll(OpenFileSource(path.c_str()));
+        return ReadArchiveEntry(archive, archive.pages[page]);
     }
 
     // Decodes one page; null on any failure.
@@ -2995,7 +3057,7 @@ struct Session {
                 Lock lock(cs);
                 latest = std::move(pic);
             }
-            PostMessageW(target, kLayersReady, 0, 0);
+            PostMessageW(target, kLayersReady, token, 0);
         }
     }
 };
@@ -3020,6 +3082,34 @@ struct MediaStatus {
     bool paused, video, failed;
 };
 
+// DataSource to AVIOContext.
+struct AvioReader {
+    SourcePtr source;
+    int64_t at = 0;
+
+    static int Read(void* p, uint8_t* buffer, int size)
+    {
+        AvioReader& r = *static_cast<AvioReader*>(p);
+        const int got = r.source->ReadAt((unsigned long long)r.at, buffer, (DWORD)size);
+        if (got < 0) return AVERROR(EIO);
+        if (!got) return AVERROR_EOF;
+        r.at += got;
+        return got;
+    }
+
+    static int64_t Seek(void* p, int64_t offset, int origin)
+    {
+        AvioReader& r = *static_cast<AvioReader*>(p);
+        const int64_t size = (int64_t)r.source->Size();
+        if (origin & AVSEEK_SIZE) return size ? size : -1;
+        origin &= ~AVSEEK_FORCE;
+        const int64_t base = origin == SEEK_SET ? 0 : origin == SEEK_CUR ? r.at
+                             : origin == SEEK_END ? size : -1;
+        if (base < 0 || base + offset < 0) return -1;
+        return r.at = base + offset;
+    }
+};
+
 // One audio or video file. A single thread demuxes, decodes and presents it.
 // Audio is the master clock; files without audio follow the system timer.
 struct Media {
@@ -3034,6 +3124,7 @@ struct Media {
     HWND window = nullptr;
     std::wstring path;
     long long entry = -1; // index inside a ZIP, or -1 for a plain file
+    const uint32_t token = NextToken();
 
     // Shared with the window thread, guarded by cs
     std::shared_ptr<Picture> latest;
@@ -3042,7 +3133,9 @@ struct Media {
     double seekTo = -1, position = 0, duration = 0;
 
     // Media thread only
-    HANDLE file = INVALID_HANDLE_VALUE;
+    AvioReader reader;
+    uint8_t* scaled = nullptr; // padded swscale output
+    size_t scaledBytes = 0;
     AVIOContext* io = nullptr;
     AVFormatContext* format = nullptr;
     AVCodecContext* vdec = nullptr;
@@ -3103,8 +3196,6 @@ struct Media {
         SetEvent(wake);
     }
 
-    bool Done() const { return !thread || WaitForSingleObject(thread, 0) == WAIT_OBJECT_0; }
-
     // Returns true if playback is now paused.
     bool TogglePause()
     {
@@ -3157,39 +3248,19 @@ struct Media {
         return latest;
     }
 
-    // ---- File access. Our own I/O, so the file can still be renamed or deleted.
-
-    static int ReadFileData(void* p, uint8_t* buffer, int size)
-    {
-        DWORD got = 0;
-        if (!ReadFile(static_cast<Media*>(p)->file, buffer, (DWORD)size, &got, nullptr))
-            return AVERROR(EIO);
-        return got ? (int)got : AVERROR_EOF;
-    }
-
-    static int64_t SeekFile(void* p, int64_t offset, int origin)
-    {
-        const HANDLE f = static_cast<Media*>(p)->file;
-        LARGE_INTEGER move, result;
-        if (origin & AVSEEK_SIZE)
-            return GetFileSizeEx(f, &result) ? result.QuadPart : -1;
-        move.QuadPart = offset;
-        return SetFilePointerEx(f, move, &result, origin & ~AVSEEK_FORCE)
-                   ? result.QuadPart : -1;
-    }
-
     static int Interrupt(void* p) { return static_cast<Media*>(p)->stop ? 1 : 0; }
 
     bool OpenContainer()
     {
         const Ffmpeg& f = GetFfmpeg();
         if (!f.ok) return false;
-        file = entry >= 0 ? ExtractToTemp(path.c_str(), (UINT32)entry, stop)
-                          : OpenShared(path.c_str(), FILE_ATTRIBUTE_NORMAL);
-        if (file == INVALID_HANDLE_VALUE) return false;
+        reader.source = entry >= 0
+            ? AdoptFile(ExtractToTemp(path.c_str(), (UINT32)entry, stop))
+            : OpenFileSource(path.c_str());
+        if (!reader.source) return false;
         unsigned char* buffer = static_cast<unsigned char*>(f.av_malloc(65536));
         if (!buffer) return false;
-        io = f.avio_alloc_context(buffer, 65536, 0, this, ReadFileData, nullptr, SeekFile);
+        io = f.avio_alloc_context(buffer, 65536, 0, &reader, AvioReader::Read, nullptr, AvioReader::Seek);
         if (!io) {
             f.av_freep(&buffer);
             return false;
@@ -3301,7 +3372,7 @@ struct Media {
         {
             Lock lock(cs);
             if (picture) latest = std::move(picture);
-            if (!posted) posted = PostMessageW(window, kMediaFrame, 0, 0) != FALSE;
+            if (!posted) posted = PostMessageW(window, kMediaFrame, token, 0) != FALSE;
         }
         SetEvent(ready);
     }
@@ -3362,9 +3433,21 @@ struct Media {
                                    last->color_range == AVCOL_RANGE_JPEG,
                                    f.sws_getCoefficients(SWS_CS_DEFAULT), 1,
                                    0, 1 << 16, 1 << 16);
-        uint8_t* data[4] = { img.pixels.data(), nullptr, nullptr, nullptr };
-        int stride[4] = { fw * 4, 0, 0, 0 };
+        // SIMD paths may write past the visible width, so convert into padded rows.
+        const int pitch = ((fw + 63) & ~63) * 4;
+        const size_t need = (size_t)pitch * ((size_t)fh + 1) + 64;
+        if (need > scaledBytes) {
+            f.av_freep(&scaled);
+            scaled = static_cast<uint8_t*>(f.av_malloc(need));
+            scaledBytes = scaled ? need : 0;
+        }
+        if (!scaled) return;
+        uint8_t* data[4] = { scaled, nullptr, nullptr, nullptr };
+        int stride[4] = { pitch, 0, 0, 0 };
         f.sws_scale(sws, last->data, last->linesize, 0, fh, data, stride);
+        for (int y = 0; y < fh; ++y)
+            memcpy(img.pixels.data() + (size_t)y * fw * 4, scaled + (size_t)y * pitch,
+                   (size_t)fw * 4);
         picture->source = source;
         picture->rotation = rotation;
         picture->video = true;
@@ -3678,6 +3761,8 @@ struct Media {
             f.av_frame_free(&work);
             f.av_frame_free(&pending);
             f.av_frame_free(&last);
+            f.av_freep(&scaled);
+            scaledBytes = 0;
             f.swr_free(&swr);
             f.sws_freeContext(sws);
             sws = nullptr;
@@ -3690,8 +3775,7 @@ struct Media {
             }
         }
         for (auto& p : pool) p.reset();
-        if (file != INVALID_HANDLE_VALUE) CloseHandle(file); // deletes a temporary file
-        file = INVALID_HANDLE_VALUE;
+        reader = AvioReader(); // deletes a temporary file
     }
 
     static DWORD WINAPI Run(void* p)
@@ -3739,12 +3823,12 @@ struct Viewer {
     std::shared_ptr<Session> inner; // the PDF or PSD open inside the current ZIP
     std::vector<std::shared_ptr<Session>> retired; // cancelled, threads finishing
     std::shared_ptr<Media> media; // the current audio or video
-    std::vector<std::shared_ptr<Media>> retiredMedia;
     std::shared_ptr<Picture> shown;
     SIZE size = {}, told = {}; // current image size; last size sent to Opus
     size_t page = 0; // page of the file, or entry of the ZIP
     size_t sub = 0; // page of the PDF inside a ZIP
     bool pending = false; // a step is posted but not yet handled
+    uint32_t generation = NextToken(); // changes with the content
     bool presented = true; // false while a load or page step is not yet on screen
     ULONGLONG deadline = 0; // the gate gives up on an unpresented step after this
     HWND hwnd = nullptr; // own window
@@ -3812,6 +3896,13 @@ static Viewer* ViewerData(HWND hwnd)
     return hwnd ? reinterpret_cast<Viewer*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA)) : nullptr;
 }
 
+// False once a re-entrant message replaced the content or destroyed the window.
+// Does not touch 'v' unless it is still alive.
+static bool StillCurrent(HWND hwnd, const Viewer* v, uint32_t generation)
+{
+    return ViewerData(hwnd) == v && v->generation == generation;
+}
+
 // Repaint of the media only; the UI texture is kept.
 static void Repaint(HWND hwnd) { InvalidateRect(hwnd, nullptr, FALSE); }
 static void RepaintNow(HWND hwnd)
@@ -3871,8 +3962,7 @@ static void DwmSet(HWND window, DWORD attribute, BOOL value)
     typedef HRESULT(WINAPI* SetFn)(HWND, DWORD, LPCVOID, DWORD);
     static const SetFn set = [] {
         SetFn fn;
-        Bind(LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32),
-             fn, "DwmSetWindowAttribute");
+        Registry().Bind(Lib::Dwm, fn, "DwmSetWindowAttribute");
         return fn;
     }();
     if (set) set(window, attribute, &value, sizeof(value));
@@ -4772,7 +4862,9 @@ static void Display(HWND hwnd, Viewer* v, std::shared_ptr<Picture> picture)
     v->message.clear();
     StartAnimation(hwnd, v);
     LockView(hwnd, v);
+    const uint32_t mine = v->generation;
     NotifySize(hwnd, v); // before painting; a resize arrives as WM_SIZE
+    if (!StillCurrent(hwnd, v, mine)) return;
     UpdateZoom(hwnd, v, ClientCursor(hwnd), true);
     RedrawNow(hwnd);
 }
@@ -4782,8 +4874,7 @@ static void StopMedia(HWND hwnd, Viewer* v)
 {
     if (!v->media) return;
     v->media->Cancel(); // stops the sound
-    v->retiredMedia.push_back(std::move(v->media));
-    v->media.reset();
+    v->media.reset(); // joins the thread before the next library starts work
     const bool captured = v->seeking;
     v->seeking = false;
     if (captured && GetCapture() == hwnd) ReleaseCapture();
@@ -4826,15 +4917,12 @@ static void Reap(Viewer* v)
     r.erase(std::remove_if(r.begin(), r.end(),
                            [](const std::shared_ptr<Session>& s) { return s->Done(); }),
             r.end());
-    auto& m = v->retiredMedia;
-    m.erase(std::remove_if(m.begin(), m.end(),
-                           [](const std::shared_ptr<Media>& s) { return s->Done(); }),
-            m.end());
 }
 
 // Closes whatever was opened from inside a ZIP, and forgets all layer panel state.
 static void DropInner(HWND hwnd, Viewer* v)
 {
+    v->generation = NextToken();
     StopMedia(hwnd, v);
     const bool captured = v->pressing;
     v->pressing = v->dragged = false;
@@ -4868,7 +4956,8 @@ static bool ShowEntry(HWND hwnd, Viewer* v, long long start)
 {
     DropInner(hwnd, v);
     KillTimer(hwnd, kAnimTimer);
-    Session& outer = *v->session;
+    const std::shared_ptr<Session> keep = v->session; // survives re-entrant loads
+    Session& outer = *keep;
     const bool zipped = !outer.archive.pages.empty();
     const wchar_t* name = outer.Name(v->page).c_str();
 
@@ -4925,6 +5014,7 @@ static void ShowPage(HWND hwnd, Viewer* v, long long page, long long sub)
         const size_t next = (size_t)std::clamp(want, 0LL, (long long)doc->pages - 1);
         if (next == v->sub) return;
         LockGate(hwnd, v);
+        v->generation = NextToken();
         v->sub = next;
         v->shown.reset(); // free the old page before decoding the new one
         if (auto picture = doc->LoadPage(v->sub)) Display(hwnd, v, std::move(picture));
@@ -4934,6 +5024,7 @@ static void ShowPage(HWND hwnd, Viewer* v, long long page, long long sub)
         v->page = (size_t)page;
         v->shown.reset();
         ShowEntry(hwnd, v, sub);
+        if (ViewerData(hwnd) != v) return;
         Reap(v);
     }
 }
@@ -4943,7 +5034,8 @@ static void ShowPage(HWND hwnd, Viewer* v, long long page, long long sub)
 static void StepPage(HWND hwnd, Viewer* v, int direction, bool jump = false)
 {
     if ((!v->session && !v->media) || v->pending) return;
-    v->pending = PostMessageW(hwnd, kStep, jump, direction) != FALSE;
+    const WPARAM tagged = ((WPARAM)v->generation << 1) | (jump ? 1 : 0);
+    v->pending = PostMessageW(hwnd, kStep, tagged, direction) != FALSE;
 }
 
 // Steps now. Extra taps are ignored while a step is in flight.
@@ -5219,7 +5311,9 @@ static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
         if (!session->Open(path, ScreenSize(hwnd))) return fail();
         v->session = std::move(session);
         if (turned) v->counter = true; // painted together with the first page
+        const std::shared_ptr<Session> current = v->session;
         const bool shown = ShowEntry(hwnd, v, 0);
+        if (ViewerData(hwnd) != v || v->session != current) return TRUE; // superseded
         // A ZIP with more to show stays open when its first page fails.
         const bool browsable = IsZip(path) &&
             (v->session->pages > 1 || (v->inner && v->inner->pages > 1));
@@ -5278,7 +5372,11 @@ static void OnMediaFrame(HWND hwnd, Viewer* v)
             v->size = v->shown->source;
             v->message.clear();
             LockView(hwnd, v);
-            if (first) NotifySize(hwnd, v);
+            if (first) {
+                const uint32_t mine = v->generation;
+                NotifySize(hwnd, v);
+                if (!StillCurrent(hwnd, v, mine)) return;
+            }
         }
         UpdateZoom(hwnd, v, ClientCursor(hwnd), true);
         if (first) {
@@ -5326,12 +5424,13 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case kStep: {
         v->pending = false;
+        if ((uint32_t)(wp >> 1) != v->generation) return 0;
         if ((!v->session && !v->media) || NavigationLocked()) return 0;
         const int dir = lp < 0 ? -1 : 1;
         const size_t count = v->session ? v->session->pages : 1;
         long long page = (long long)v->page, sub = (long long)v->sub;
 
-        if (wp) { // Home or End
+        if (wp & 1) { // Home or End
             page = dir < 0 ? 0 : (long long)count - 1;
             sub = dir < 0 ? 0 : kLastPage;
         } else if (v->inner && v->inner->pdf &&
@@ -5359,6 +5458,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (!v->session) return 0;
         ShowCounter(hwnd, v); // first, so the new page is painted with its index
         try { ShowPage(hwnd, v, page, sub); } catch (...) { ShowFailure(hwnd, v); }
+        if (ViewerData(hwnd) != v) return 0;
         RedrawNow(hwnd); // the inner page count may be new
         ShowCounter(hwnd, v); // the idle time starts once the page is on screen
         if (v->presented) FlushStepKeys(); // last: v is not used after this
@@ -5371,11 +5471,13 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case kMediaFrame:
-        try { OnMediaFrame(hwnd, v); } catch (...) {}
+        if (v->media && v->media->token == (uint32_t)wp) {
+            try { OnMediaFrame(hwnd, v); } catch (...) {}
+        }
         return 0;
 
     case kLayersReady: {
-        if (!v->session || !Doc(v)->psd) return 0;
+        if (!v->session || !Doc(v)->psd || Doc(v)->token != (uint32_t)wp) return 0;
         std::shared_ptr<Picture> picture = Doc(v)->Take();
         if (picture) {
             v->shown = std::move(picture);
@@ -5424,7 +5526,6 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         Clear(hwnd, v); // no repaint: clearing must not flash anything
         if (msg == DVPLUGINMSG_CLEARFORDELETE) { // wait until every file is released
             v->retired.clear();
-            v->retiredMedia.clear();
         }
         return TRUE;
 
@@ -5589,7 +5690,6 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         RestoreFrame(v); // cloaks first, so the teardown below is never seen
         Clear(hwnd, v);
         v->retired.clear(); // waits for the threads before the DLL can unload
-        v->retiredMedia.clear();
         v->main.Reset();
         v->factory.reset();
         return 0;
