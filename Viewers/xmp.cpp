@@ -1034,13 +1034,22 @@ struct XmpTempFile {
     XmpTempFile& operator=(const XmpTempFile&) = delete;
 };
 
-// 'entry' is the ZIP page on screen; ignored for other files.
-static XmpList LookupXmp(const std::wstring& path, long long entry)
+// XMP-INSTANT-PATCH
+// Used by the worker thread only. Never destroyed; the job object kills the child.
+static ExifToolBridge& SharedExifTool()
 {
-    static XmpStore store;
-    static std::wstring listed; // the ZIP that 'pages' belongs to
-    static std::vector<ZipPage> pages;
-    static ExifToolBridge tool;
+    static ExifToolBridge* tool = new ExifToolBridge;
+    return *tool;
+}
+static volatile LONG g_xmpQueued = 0; // unstarted requests; cancels prefetch
+
+// 'entry' is the ZIP page on screen; ignored for other files.
+static XmpList LookupXmp(const std::wstring& path, long long entry, bool prefetch)
+{
+    static XmpStore& store = *new XmpStore;
+    static std::wstring& listed = *new std::wstring; // the ZIP that 'pages' belongs to
+    static std::vector<ZipPage>& pages = *new std::vector<ZipPage>;
+    ExifToolBridge& tool = SharedExifTool();
     Lock lock(store.mutex.cs);
     XmpReload(store);
     const bool zip = IsZip(path.c_str());
@@ -1074,6 +1083,7 @@ static XmpList LookupXmp(const std::wstring& path, long long entry)
     std::vector<XmpRequest> requests;
     for (const std::string& line : store.wanted)
         requests.push_back(XmpParseRequest(line));
+    if (prefetch && InterlockedCompareExchange(&g_xmpQueued, 0, 0)) return nullptr;
     if (!tool.Ensure()) return XmpNotice(L"codec\\exiftool.exe did not load");
     std::string reply;
     if (!tool.Execute(XmpArguments(requests, store.showMissing) + XmpUtf8(target) + "\n",
@@ -1098,12 +1108,184 @@ static const wchar_t kOverlayClass[] = L"XmpOverlay";
 static const wchar_t kProp[] = L"XmpOverlayState";
 static const UINT kRefresh = WM_APP + 1;
 
+// ---- Background lookup
+
+struct XmpJob {
+    HWND viewer, window;
+    std::wstring path;
+    long long entry;
+    uint64_t generation;
+};
+struct XmpResult {
+    HWND viewer;
+    uint64_t generation;
+    XmpList list;
+};
+
+class XmpWorker {
+    CRITICAL_SECTION cs;
+    CONDITION_VARIABLE wake, idle;
+    std::vector<XmpJob> queue;   // at most one unstarted job per viewer
+    std::vector<XmpResult> done; // at most one unclaimed result per viewer
+    std::wstring reading;        // non-ZIP file being read right now
+    uint64_t serial = 0;
+    LONG started = 0;
+
+    template <class T>
+    static void Erase(std::vector<T>& items, HWND viewer)
+    {
+        items.erase(std::remove_if(items.begin(), items.end(),
+                                   [viewer](const T& i) { return i.viewer == viewer; }),
+                    items.end());
+    }
+
+    static DWORD WINAPI Entry(void* self)
+    {
+        static_cast<XmpWorker*>(self)->Run();
+        return 0;
+    }
+
+    // Starts Perl and ExifTool before the first file is opened.
+    static void Warm()
+    {
+        GetSevenZip();
+        if (!ExifToolBridge::Installed()) return;
+        ExifToolBridge& tool = SharedExifTool();
+        std::string reply;
+        if (tool.Ensure()) tool.Execute("-ver\n", reply);
+    }
+
+    void Run()
+    {
+        try { Warm(); } catch (...) {}
+        XmpJob next = {};
+        bool haveNext = false;
+        for (;;) {
+            XmpJob job = {};
+            bool prefetch = false;
+            {
+                Lock lock(cs);
+                while (queue.empty() && !haveNext)
+                    SleepConditionVariableCS(&wake, &cs, INFINITE);
+                if (!queue.empty()) { // real requests always come first
+                    job = queue.front();
+                    queue.erase(queue.begin());
+                } else {
+                    job = next;
+                    prefetch = true;
+                }
+                haveNext = false;
+                InterlockedExchange(&g_xmpQueued, (LONG)queue.size());
+                if (!IsZip(job.path.c_str())) reading = job.path;
+            }
+
+            XmpList list;
+            try { list = LookupXmp(job.path, job.entry, prefetch); } catch (...) {}
+
+            {
+                Lock lock(cs);
+                reading.clear();
+                if (!prefetch) {
+                    Erase(done, job.viewer);
+                    done.push_back({ job.viewer, job.generation, list });
+                }
+            }
+            WakeAllConditionVariable(&idle);
+            if (prefetch) continue;
+            PostMessageW(job.window, kRefresh, 0, 0);
+            if (job.entry >= 0 && IsZip(job.path.c_str())) {
+                next = job;
+                ++next.entry;
+                haveNext = true;
+            }
+        }
+    }
+
+public:
+    XmpWorker()
+    {
+        InitializeCriticalSection(&cs);
+        InitializeConditionVariable(&wake);
+        InitializeConditionVariable(&idle);
+    }
+
+    void Start()
+    {
+        if (InterlockedExchange(&started, 1)) return;
+        const HANDLE thread = CreateThread(nullptr, 0, Entry, this, 0, nullptr);
+        if (thread) CloseHandle(thread);
+        else InterlockedExchange(&started, 0);
+    }
+
+    // Replaces this viewer's unstarted job, so fast scrolling builds no backlog.
+    uint64_t Submit(HWND viewer, HWND window, const std::wstring& path, long long entry)
+    {
+        Start();
+        uint64_t generation;
+        {
+            Lock lock(cs);
+            generation = ++serial; // unique across all viewers
+            Erase(queue, viewer);
+            queue.push_back({ viewer, window, path, entry, generation });
+            InterlockedExchange(&g_xmpQueued, (LONG)queue.size());
+        }
+        WakeConditionVariable(&wake);
+        return generation;
+    }
+
+    // True if the result for this exact generation has arrived.
+    bool Take(HWND viewer, uint64_t generation, XmpList& list)
+    {
+        Lock lock(cs);
+        for (size_t i = 0; i < done.size(); ++i) {
+            if (done[i].viewer != viewer) continue;
+            const bool current = done[i].generation == generation;
+            if (current) list = done[i].list;
+            done.erase(done.begin() + i);
+            return current;
+        }
+        return false;
+    }
+
+    void Forget(HWND viewer)
+    {
+        Lock lock(cs);
+        Erase(queue, viewer);
+        Erase(done, viewer);
+        InterlockedExchange(&g_xmpQueued, (LONG)queue.size());
+    }
+
+    // Before a delete or rename: drop queued reads and wait for an active one.
+    void ReleaseFile(const std::wstring& path)
+    {
+        Lock lock(cs);
+        queue.erase(std::remove_if(queue.begin(), queue.end(), [&](const XmpJob& j) {
+                        return lstrcmpiW(j.path.c_str(), path.c_str()) == 0;
+                    }), queue.end());
+        InterlockedExchange(&g_xmpQueued, (LONG)queue.size());
+        const ULONGLONG deadline = GetTickCount64() + 2000;
+        while (lstrcmpiW(reading.c_str(), path.c_str()) == 0) {
+            const ULONGLONG now = GetTickCount64();
+            if (now >= deadline) break;
+            SleepConditionVariableCS(&idle, &cs, (DWORD)(deadline - now));
+        }
+    }
+};
+
+static XmpWorker& GetWorker()
+{
+    static XmpWorker* worker = new XmpWorker; // lives as long as the pinned DLL
+    return *worker;
+}
+
 struct Overlay {
     HWND viewer = nullptr, window = nullptr;
     std::wstring path;
     XmpList list;
     long long entry = -1; // ZIP page on screen
-    bool pending = false, pressed = false, dirty = false;
+    bool dirty = false, awaitPage = false; // awaitPage: ZIP page not known yet
+    uint64_t generation = 0;               // the only result this overlay accepts
+    ULONGLONG loadedAt = 0;
     XmpGeometry drawn = {}; // geometry last rendered; h is the height limit
     UINT dpi = 96;          // DPI last rendered
     int drag = kZoneNone;
@@ -1413,19 +1595,34 @@ static bool Render(Overlay& o, const XmpGeometry& g, const RECT& mon, UINT dpi)
     return ok;
 }
 
+static void XmpSubmit(Overlay& o)
+{
+    o.awaitPage = false;
+    o.generation = GetWorker().Submit(o.viewer, o.window, o.path, o.entry);
+}
+
+static bool XmpPageMoved(const Overlay& o)
+{
+    if (!IsZip(o.path.c_str())) return false;
+    const long long entry = XmpShownEntry(o.viewer);
+    return entry >= 0 && entry != o.entry;
+}
+
 static void Refresh(Overlay& o)
 {
     const XmpDpiScope aware;
     if (IsZip(o.path.c_str())) { // follow page changes
         const long long entry = XmpShownEntry(o.viewer);
-        if (entry != o.entry) {
+        // After 1 s without a page, look up anyway so old data does not linger.
+        const bool gaveUp = o.awaitPage && GetTickCount64() - o.loadedAt > 1000;
+        if ((entry >= 0 && (o.awaitPage || entry != o.entry)) || gaveUp) {
             o.entry = entry;
-            o.pending = true;
+            XmpSubmit(o);
         }
     }
-    if (o.pending) {
-        o.pending = false;
-        o.list = LookupXmp(o.path, o.entry);
+    XmpList fresh;
+    if (GetWorker().Take(o.viewer, o.generation, fresh)) {
+        o.list = fresh;
         o.dirty = true;
         wchar_t text[64];
         wsprintfW(text, L"[xmp] fields: %u\n",
@@ -1433,8 +1630,8 @@ static void Refresh(Overlay& o)
         OutputDebugStringW(text);
     }
     const HWND root = GetAncestor(o.viewer, GA_ROOT);
-    if (!o.list || o.list->empty() || o.pressed || !IsWindowVisible(o.viewer) ||
-        IsIconic(root)) {
+    // o.list changes only when a lookup completes, so the old frame stays until then.
+    if (!o.list || o.list->empty() || !IsWindowVisible(o.viewer) || IsIconic(root)) {
         EndDrag(o);
         ShowWindow(o.window, SW_HIDE);
         return;
@@ -1446,8 +1643,7 @@ static void Refresh(Overlay& o)
     if (o.dirty || dpi != o.dpi || g.w != o.drawn.w || g.h != o.drawn.h ||
         g.divider != o.drawn.divider) {
         if (!Render(o, g, mon, dpi)) {
-            o.dirty = true;
-            ShowWindow(o.window, SW_HIDE);
+            o.dirty = true; // keep the previous frame and retry
             return;
         }
         o.dirty = false;
@@ -1521,8 +1717,12 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         try {
             switch (msg) {
             case WM_TIMER:
-                if (wp == 2) PollMouse(*o);
-                else Refresh(*o);
+                if (wp == 2) {
+                    PollMouse(*o);
+                    if (XmpPageMoved(*o)) Refresh(*o);
+                } else {
+                    Refresh(*o);
+                }
                 return 0;
             case kRefresh:
                 Refresh(*o);
@@ -1599,7 +1799,6 @@ static void OnViewerMessage(HWND hwnd, UINT msg, LPARAM lp)
     case DVPLUGINMSG_CLEAR:
     case DVPLUGINMSG_CLEARFORDELETE:
     case WM_DESTROY:
-    case WM_LBUTTONDOWN:
     case WM_LBUTTONUP:
     case WM_CAPTURECHANGED:
         break;
@@ -1619,18 +1818,20 @@ static void OnViewerMessage(HWND hwnd, UINT msg, LPARAM lp)
         }
         o->path = path;
         o->entry = -1;
-        o->list.reset();
-        o->pressed = false;
-        o->pending = true;
+        o->generation = 0; // results for earlier files no longer apply
+        o->awaitPage = IsZip(path);
+        o->loadedAt = GetTickCount64();
         EnsureWindow(*o);
         if (o->window) {
-            ShowWindow(o->window, SW_HIDE); // never show the previous file's data
-            PostMessageW(o->window, kRefresh, 0, 0); // after the picture has loaded
+            // Plain files are read while the picture loads. ZIPs need the page first.
+            if (!o->awaitPage) XmpSubmit(*o);
+            PostMessageW(o->window, kRefresh, 0, 0);
         }
         return;
     }
     if (!o) return;
     if (msg == WM_DESTROY) {
+        GetWorker().Forget(hwnd);
         RemovePropW(hwnd, kProp);
         if (o->window) {
             SetWindowLongPtrW(o->window, GWLP_USERDATA, 0);
@@ -1639,17 +1840,12 @@ static void OnViewerMessage(HWND hwnd, UINT msg, LPARAM lp)
         delete o;
         return;
     }
-    if (msg == WM_LBUTTONDOWN) {
-        o->pressed = true;
-        if (o->window) ShowWindow(o->window, SW_HIDE);
-        return;
-    }
-    if (msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) {
-        o->pressed = false;
-    } else { // cleared
-        o->pending = false;
-        o->list.reset();
-        if (o->window) ShowWindow(o->window, SW_HIDE);
+    if (msg == DVPLUGINMSG_CLEAR || msg == DVPLUGINMSG_CLEARFORDELETE) {
+        o->awaitPage = false; // the frame on screen is deliberately kept
+        if (msg == DVPLUGINMSG_CLEARFORDELETE) {
+            o->generation = 0;
+            GetWorker().ReleaseFile(o->path);
+        }
     }
     if (o->window) PostMessageW(o->window, kRefresh, 0, 0);
 }
@@ -1694,6 +1890,7 @@ static DWORD WINAPI Watch(void*)
         EVENT_OBJECT_CREATE, EVENT_OBJECT_CREATE, g_module, OnCreate,
         GetCurrentProcessId(), 0, WINEVENT_INCONTEXT);
     OutputDebugStringW(hook ? L"[xmp] watching\n" : L"[xmp] watch failed\n");
+    GetWorker().Start(); // pre-warms ExifTool
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0) DispatchMessageW(&m);
     return 0;
