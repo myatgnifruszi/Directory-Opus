@@ -17,6 +17,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
+#include <math.h>
+
 #include <algorithm>
 #include <initializer_list>
 #include <memory>
@@ -500,15 +502,54 @@ static XmpList XmpSelect(const XvPairs& raw, const std::vector<std::string>& wan
 // ---- Configuration and cache
 
 // XMP-LAYOUT-PATCH
-struct XmpLayout {
+// XMP-V2-PATCH
+struct XmpLayout { // 96-DPI units, fractional so physical pixels round-trip exactly
     bool hasPos, hasSize, hasDivider;
-    int x, y; // relative to the top-left of the target area
-    int w, h, divider;
+    double x, y; // relative to the top-left of the target area
+    double w, h, divider; // h is the maximum height budget
 };
-struct XmpGeometry { int x, y, w, h, divider; }; // x, y in screen coordinates
+struct XmpGeometry { int x, y, w, h, divider; }; // physical pixels, screen x/y
 enum { kZoneNone, kZoneMove, kZoneLeft, kZoneRight, kZoneDivider };
-static const int kMinWidth = 120, kMinColumn = 24;
+static const int kMinWidth = 120, kMinColumn = 24; // 96-DPI units
 static const int kEdgeGrip = 6, kDividerGrip = 5, kHalfGap = 4;
+
+static int XmpPx(double units, UINT dpi) { return (int)lround(units * dpi / 96.0); }
+
+// Locale-independent "a" or "a,b" with optional decimals.
+static bool XmpParseUnits(const char* p, double* out, int count)
+{
+    const auto skip = [&p] { while (*p == ' ' || *p == '\t') ++p; };
+    for (int i = 0; i < count; ++i) {
+        skip();
+        if (i) {
+            if (*p++ != ',') return false;
+            skip();
+        }
+        const bool minus = *p == '-';
+        if (*p == '-' || *p == '+') ++p;
+        double v = 0, place = 1;
+        bool digits = false;
+        for (; *p >= '0' && *p <= '9'; ++p, digits = true) v = v * 10 + (*p - '0');
+        if (*p == '.')
+            for (++p; *p >= '0' && *p <= '9'; ++p, digits = true)
+                v += (*p - '0') * (place /= 10);
+        if (!digits || v > 1000000) return false;
+        out[i] = minus ? -v : v;
+    }
+    skip();
+    return *p == '\0';
+}
+
+static std::string XmpFormatUnits(double v)
+{
+    const long n = lround(v * 100), a = n < 0 ? -n : n;
+    char s[32];
+    if (a % 100)
+        snprintf(s, sizeof(s), "%s%ld.%02ld", n < 0 ? "-" : "", a / 100, a % 100);
+    else
+        snprintf(s, sizeof(s), "%s%ld", n < 0 ? "-" : "", a / 100);
+    return s;
+}
 
 struct XmpLayoutStore {
     GlobalMutex mutex;
@@ -597,10 +638,11 @@ static void SaveXmpLayout(const XmpLayout& layout)
         return; // UTF-16 is not supported
 
     static const char* const keys[3] = { "@Pos=", "@Size=", "@Divider=" };
-    char values[3][64];
-    snprintf(values[0], 64, "@Pos=%d,%d", layout.x, layout.y);
-    snprintf(values[1], 64, "@Size=%d,%d", layout.w, layout.h);
-    snprintf(values[2], 64, "@Divider=%d", layout.divider);
+    const std::string values[3] = {
+        "@Pos=" + XmpFormatUnits(layout.x) + "," + XmpFormatUnits(layout.y),
+        "@Size=" + XmpFormatUnits(layout.w) + "," + XmpFormatUnits(layout.h),
+        "@Divider=" + XmpFormatUnits(layout.divider)
+    };
 
     const char* eol = text.find("\r\n") != std::string::npos ||
                       text.find('\n') == std::string::npos ? "\r\n" : "\n";
@@ -707,31 +749,30 @@ static void XmpReload(XmpStore& store)
         if (a == std::string::npos || line[a] == '#' || line[a] == ';') continue;
         line = line.substr(a, line.find_last_not_of(" \t\r") - a + 1);
         if (line[0] == '@') { // directives are never tag names
-            int x = 0, y = 0;
-            char extra = 0;
+            double v[2] = {};
             if (lstrcmpiA(line.c_str(), "@ShowMissing") == 0) {
                 store.showMissing = true;
             } else if (StrCmpNIA(line.c_str(), "@Pos=", 5) == 0) {
-                if (sscanf(line.c_str() + 5, "%d , %d %c", &x, &y, &extra) == 2) {
-                    layout.x = x;
-                    layout.y = y;
+                if (XmpParseUnits(line.c_str() + 5, v, 2)) {
+                    layout.x = v[0];
+                    layout.y = v[1];
                     layout.hasPos = true;
                 }
             } else if (StrCmpNIA(line.c_str(), "@Size=", 6) == 0) {
-                if (sscanf(line.c_str() + 6, "%d , %d %c", &x, &y, &extra) == 2 &&
-                    x > 0 && y > 0) {
-                    layout.w = x;
-                    layout.h = y;
+                if (XmpParseUnits(line.c_str() + 6, v, 2) && v[0] > 0 && v[1] > 0) {
+                    layout.w = v[0];
+                    layout.h = v[1];
                     layout.hasSize = true;
                 }
             } else if (StrCmpNIA(line.c_str(), "@Divider=", 9) == 0) {
-                if (sscanf(line.c_str() + 9, "%d %c", &x, &extra) == 1 && x > 0) {
-                    layout.divider = x;
+                if (XmpParseUnits(line.c_str() + 9, v, 1) && v[0] > 0) {
+                    layout.divider = v[0];
                     layout.hasDivider = true;
                 }
             }
             continue;
         }
+
         XmpReplace(line, "Xmp.Iptc4xmpCore.", "Xmp.iptc.");
         XmpReplace(line, "Xmp.Iptc4xmpExt.", "Xmp.iptcExt.");
         store.wanted.push_back(line);
@@ -1102,12 +1143,86 @@ struct Overlay {
     XmpList list;
     long long entry = -1; // ZIP page on screen
     bool pending = false, pressed = false, dirty = false;
-    XmpGeometry shown = {}; // geometry of the window on screen
+    XmpGeometry shown = {}; // window on screen; h is the fitted height
+    int budget = 0;         // height limit used by the last Render
+    UINT dpi = 96;          // DPI used by the last Render
     int drag = kZoneNone;
-    XmpGeometry start = {}; // geometry when the drag began
-    XmpLayout live = {};    // layout while dragging
-    POINT anchor = {};      // cursor position when the drag began
+    XmpGeometry start = {}, live = {}; // physical pixels while dragging
+    UINT dragDpi = 96;
+    POINT anchor = {};      // cursor position of the button press
 };
+
+// ---- DPI support, bound at run time
+
+struct XmpDpiApi {
+    typedef UINT (WINAPI* ForWindowFn)(HWND);
+    typedef BOOL (WINAPI* ParamsFn)(UINT, UINT, PVOID, UINT, UINT);
+    typedef HANDLE (WINAPI* SetContextFn)(HANDLE);
+    typedef HRESULT (WINAPI* ForMonitorFn)(HMONITOR, int, UINT*, UINT*);
+    ForWindowFn forWindow;
+    ParamsFn params;
+    SetContextFn setContext;
+    ForMonitorFn forMonitor;
+
+    XmpDpiApi()
+    {
+        const HMODULE user = GetModuleHandleW(L"user32.dll");
+        Bind(user, forWindow, "GetDpiForWindow");
+        Bind(user, params, "SystemParametersInfoForDpi");
+        Bind(user, setContext, "SetThreadDpiAwarenessContext");
+        Bind(LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32),
+             forMonitor, "GetDpiForMonitor");
+    }
+};
+static const XmpDpiApi& GetDpiApi()
+{
+    static XmpDpiApi api;
+    return api;
+}
+
+// Makes cursor, monitor and window coordinates physical pixels on this thread.
+struct XmpDpiScope {
+    HANDLE previous = nullptr;
+    XmpDpiScope()
+    {
+        const auto set = GetDpiApi().setContext;
+        if (!set) return;
+        previous = set(reinterpret_cast<HANDLE>(static_cast<LONG_PTR>(-4))); // PMv2
+        if (!previous)
+            previous = set(reinterpret_cast<HANDLE>(static_cast<LONG_PTR>(-3))); // PM
+    }
+    ~XmpDpiScope() { if (previous) GetDpiApi().setContext(previous); }
+    XmpDpiScope(const XmpDpiScope&) = delete;
+    XmpDpiScope& operator=(const XmpDpiScope&) = delete;
+};
+
+static UINT XmpSystemDpi()
+{
+    const HDC dc = GetDC(nullptr);
+    const int dpi = dc ? GetDeviceCaps(dc, LOGPIXELSX) : 0;
+    if (dc) ReleaseDC(nullptr, dc);
+    return dpi > 0 ? (UINT)dpi : 96;
+}
+
+// DPI of the monitor the overlay is confined to.
+static UINT XmpDpi(HWND viewer)
+{
+    const XmpDpiApi& api = GetDpiApi();
+    UINT x = 0, y = 0;
+    if (api.forMonitor &&
+        SUCCEEDED(api.forMonitor(MonitorFromWindow(viewer, MONITOR_DEFAULTTONEAREST),
+                                 0 /* effective */, &x, &y)) && x)
+        return x;
+    if (api.forWindow) {
+        const UINT dpi = api.forWindow(viewer);
+        if (dpi) return dpi;
+    }
+    return XmpSystemDpi();
+}
+
+// ---- Geometry
+
+static int XmpClamp(int v, int lo, int hi) { return std::max(lo, std::min(v, hi)); }
 
 static bool HasClass(HWND hwnd, const wchar_t* wanted)
 {
@@ -1115,44 +1230,46 @@ static bool HasClass(HWND hwnd, const wchar_t* wanted)
     return GetClassNameW(hwnd, name, 64) && lstrcmpiW(name, wanted) == 0;
 }
 
-// The whole monitor for the standalone viewer, else the viewer pane.
-static RECT TargetArea(HWND viewer)
+static RECT XmpMonitorRect(HWND viewer)
 {
     MONITORINFO mi = {};
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(MonitorFromWindow(viewer, MONITOR_DEFAULTTONEAREST), &mi);
-    RECT area = mi.rcMonitor;
+    return mi.rcMonitor;
+}
+
+// The whole monitor for the standalone viewer, else the viewer pane.
+static RECT TargetArea(HWND viewer)
+{
+    RECT area = XmpMonitorRect(viewer);
     if (!HasClass(GetAncestor(viewer, GA_ROOT), L"dopus.viewpicframe"))
         GetWindowRect(viewer, &area);
     return area;
 }
 
-// Applies the defaults and limits to a saved (or partly saved) layout.
+// Applies DPI scaling, defaults and monitor bounds to a saved layout.
+// The bottom edge is clamped later, once the fitted height is known.
 static XmpGeometry ResolveGeometry(HWND viewer, const XmpLayout& l)
 {
-    MONITORINFO mi = {};
-    mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(MonitorFromWindow(viewer, MONITOR_DEFAULTTONEAREST), &mi);
+    const RECT m = XmpMonitorRect(viewer);
     const RECT area = TargetArea(viewer);
-    const int maxW = std::max<int>(kMinWidth, GetSystemMetrics(SM_CXVIRTUALSCREEN));
-    const int maxH = std::max<int>(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+    const UINT dpi = XmpDpi(viewer);
+    const int monW = std::max<int>(1, m.right - m.left);
+    const int monH = std::max<int>(1, m.bottom - m.top);
+    const int minW = std::min(XmpPx(kMinWidth, dpi), monW);
+    const int minCol = std::min(XmpPx(kMinColumn, dpi), minW / 2);
 
     XmpGeometry g = {};
-    g.w = l.hasSize ? l.w : (int)(mi.rcMonitor.right - mi.rcMonitor.left) / 2;
-    g.h = l.hasSize ? l.h : (int)(mi.rcMonitor.bottom - mi.rcMonitor.top) / 2;
-    g.w = std::max(kMinWidth, std::min(g.w, maxW));
-    g.h = std::max(1, std::min(g.h, maxH));
-    g.divider = l.hasDivider ? l.divider : g.w / 2;
-    g.divider = std::max(kMinColumn, std::min(g.divider, g.w - kMinColumn));
-    g.x = area.left + (l.hasPos ? l.x : 0);
-    g.y = area.top + (l.hasPos ? l.y : 0);
-    const RECT r = { g.x, g.y, g.x + g.w, g.y + g.h };
-    if (!MonitorFromRect(&r, MONITOR_DEFAULTTONULL)) { // e.g. a monitor was removed
-        g.x = area.left;
-        g.y = area.top;
-    }
+    g.w = XmpClamp(l.hasSize ? XmpPx(l.w, dpi) : monW / 2, minW, monW);
+    g.h = XmpClamp(l.hasSize ? XmpPx(l.h, dpi) : monH / 2, 1, monH);
+    g.divider = XmpClamp(l.hasDivider ? XmpPx(l.divider, dpi) : g.w / 2,
+                         minCol, g.w - minCol);
+    g.x = XmpClamp(area.left + (l.hasPos ? XmpPx(l.x, dpi) : 0), m.left, m.right - g.w);
+    g.y = XmpClamp(area.top + (l.hasPos ? XmpPx(l.y, dpi) : 0), m.top, m.bottom - 1);
     return g;
 }
+
+// ---- Mouse
 
 static bool KeyDown(int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; }
 static bool PrimaryDown() // GetAsyncKeyState reports physical buttons
@@ -1160,20 +1277,24 @@ static bool PrimaryDown() // GetAsyncKeyState reports physical buttons
     return KeyDown(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON);
 }
 
-static int HitZone(const Overlay& o)
+static int HitZoneAt(const Overlay& o, POINT p)
 {
-    POINT p = {};
     RECT r = {};
-    if (!IsWindowVisible(o.window) || !GetCursorPos(&p) ||
-        !GetWindowRect(o.window, &r) || !PtInRect(&r, p))
+    if (!IsWindowVisible(o.window) || !GetWindowRect(o.window, &r) || !PtInRect(&r, p))
         return kZoneNone;
     if (KeyDown(VK_MENU)) return kZoneMove;
     const int x = p.x - r.left;
-    if (x < kEdgeGrip) return kZoneLeft;
-    if (x >= (r.right - r.left) - kEdgeGrip) return kZoneRight;
-    if (x >= o.shown.divider - kDividerGrip && x <= o.shown.divider + kDividerGrip)
-        return kZoneDivider;
+    const int edge = XmpPx(kEdgeGrip, o.dpi), grip = XmpPx(kDividerGrip, o.dpi);
+    if (x < edge) return kZoneLeft;
+    if (x >= (r.right - r.left) - edge) return kZoneRight;
+    if (x >= o.shown.divider - grip && x <= o.shown.divider + grip) return kZoneDivider;
     return kZoneNone;
+}
+
+static int HitZone(const Overlay& o)
+{
+    POINT p = {};
+    return GetCursorPos(&p) ? HitZoneAt(o, p) : kZoneNone;
 }
 
 static void SetZoneCursor(int zone)
@@ -1181,14 +1302,17 @@ static void SetZoneCursor(int zone)
     SetCursor(LoadCursorW(nullptr, zone == kZoneMove ? IDC_SIZEALL : IDC_SIZEWE));
 }
 
-static void BeginDrag(Overlay& o, int zone)
+static void BeginDrag(Overlay& o, int zone, POINT at)
 {
-    if (!GetCursorPos(&o.anchor)) return;
+    const XmpDpiScope aware;
+    o.anchor = at;
     o.start = ResolveGeometry(o.viewer, CurrentLayout());
-    const RECT area = TargetArea(o.viewer);
-    o.live = { true, true, true, (int)(o.start.x - area.left),
-               (int)(o.start.y - area.top), o.start.w, o.start.h, o.start.divider };
+    if (zone == kZoneMove) o.start.y = o.shown.y; // no dead travel after a bottom clamp
+    o.live = o.start;
+    o.dragDpi = XmpDpi(o.viewer);
     o.drag = zone;
+    SetWindowLongPtrW(o.window, GWL_EXSTYLE,
+        GetWindowLongPtrW(o.window, GWL_EXSTYLE) & ~(LONG_PTR)WS_EX_TRANSPARENT);
     // Mouse capture is only reliable for the foreground window's thread.
     SetForegroundWindow(GetAncestor(o.viewer, GA_ROOT));
     SetCapture(o.window);
@@ -1204,24 +1328,42 @@ static void EndDrag(Overlay& o)
     if (o.drag == kZoneNone) return;
     o.drag = kZoneNone; // first: ReleaseCapture re-enters through WM_CAPTURECHANGED
     if (GetCapture() == o.window) ReleaseCapture();
-    const XmpGeometry g = ResolveGeometry(o.viewer, o.live);
-    if (memcmp(&g, &o.start, sizeof(g)) == 0) return; // a click without movement
+    const XmpGeometry g = o.live, s = o.start;
+    if (memcmp(&g, &s, sizeof(g)) == 0) return; // a click without movement
+
+    // Only overwrite what the drag changed, so temporary clamps are not persisted.
+    const XmpDpiScope aware;
     const RECT area = TargetArea(o.viewer);
-    const XmpLayout saved = { true, true, true, (int)(g.x - area.left),
-                              (int)(g.y - area.top), g.w, g.h, g.divider };
-    SaveXmpLayout(saved);
+    const double unit = 96.0 / o.dragDpi;
+    XmpLayout out = CurrentLayout();
+    if (!out.hasPos || g.x != s.x || g.w != s.w) out.x = (g.x - area.left) * unit;
+    if (!out.hasPos || g.y != s.y) out.y = (g.y - area.top) * unit;
+    if (!out.hasSize || g.w != s.w) out.w = g.w * unit;
+    if (!out.hasSize) out.h = g.h * unit;
+    if (!out.hasDivider || g.divider != s.divider) out.divider = g.divider * unit;
+    out.hasPos = out.hasSize = out.hasDivider = true;
+    SaveXmpLayout(out);
 }
 
-static bool Render(Overlay& o, const XmpGeometry& g)
+// ---- Drawing
+
+static bool Render(Overlay& o, const XmpGeometry& g, const RECT& mon, UINT dpi)
 {
-    const int width = g.w, height = g.h, maxHeight = g.h;
-    const int label = g.divider - kHalfGap, valueX = g.divider + kHalfGap;
-    if (width <= valueX || label <= 0 || height <= 0) return false;
+    const int width = g.w, halfGap = XmpPx(kHalfGap, dpi);
+    const int label = g.divider - halfGap, valueX = g.divider + halfGap;
+    if (width <= valueX || label <= 0 || g.h <= 0) return false;
 
     NONCLIENTMETRICSW ncm = {};
     ncm.cbSize = sizeof(ncm);
-    if (!SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0))
-        return false;
+    const XmpDpiApi& api = GetDpiApi();
+    if (!api.params ||
+        !api.params(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, dpi)) {
+        if (!SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0))
+            return false;
+        // These metrics are already at system DPI, so scale relative to that.
+        ncm.lfMessageFont.lfHeight =
+            MulDiv(ncm.lfMessageFont.lfHeight, (int)dpi, (int)XmpSystemDpi());
+    }
     ncm.lfMessageFont.lfQuality = ANTIALIASED_QUALITY; // gray coverage, no color fringes
     HFONT font = CreateFontIndirectW(&ncm.lfMessageFont);
     HDC dc = CreateCompatibleDC(nullptr);
@@ -1230,6 +1372,8 @@ static bool Render(Overlay& o, const XmpGeometry& g)
     GetTextMetricsW(dc, &tm);
     const int line = std::max<int>(1, tm.tmHeight);
     const UINT wrap = DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
+    const int monH = std::max<int>(1, mon.bottom - mon.top);
+    const int maxHeight = std::min(monH, std::max(g.h, line + 2));
 
     const std::vector<XmpField>& fields = *o.list;
     std::vector<int> lines;
@@ -1241,7 +1385,7 @@ static bool Render(Overlay& o, const XmpGeometry& g)
         lines.push_back(std::max<int>(1, (r.bottom + line - 1) / line));
         total += (long long)lines.back() * line;
     }
-    while (total > maxHeight) {
+    while (total > maxHeight - 2) {
         const auto tallest = std::max_element(lines.begin(), lines.end());
         if (tallest == lines.end() || *tallest <= 1) break;
         --*tallest;
@@ -1249,22 +1393,36 @@ static bool Render(Overlay& o, const XmpGeometry& g)
         total -= line;
     }
 
+    // Lay out whole lines first: 1 px above the first row, 1 px below the last.
+    size_t count = 0;
+    int bottom = 1;
+    for (; count < fields.size(); ++count) {
+        const int room = (maxHeight - 1 - bottom) / line;
+        if (room <= 0) break;
+        if (lines[count] > room) {
+            lines[count] = room;
+            cut[count] = 1;
+        }
+        bottom += lines[count] * line;
+    }
+    const int finalHeight = bottom + 1;
+    const int top = XmpClamp(g.y, mon.top, mon.bottom - finalHeight);
+
     BITMAPINFO bmi = {};
     bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
     bmi.bmiHeader.biWidth = width;
-    bmi.bmiHeader.biHeight = -height;
+    bmi.bmiHeader.biHeight = -finalHeight;
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     void* bits = nullptr;
-    HBITMAP bitmap = height > 0
-        ? CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    HBITMAP bitmap = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
     bool ok = false;
     if (bitmap) {
         HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(255, 255, 255));
-        int y = 0;
-        for (size_t i = 0; i < fields.size() && y < height; ++i) {
+        int y = 1;
+        for (size_t i = 0; i < count; ++i) {
             const int h = lines[i] * line;
             RECT left = { 0, y, label, y + line };
             RECT right = { valueX, y, width, y + h };
@@ -1277,13 +1435,13 @@ static bool Render(Overlay& o, const XmpGeometry& g)
         GdiFlush();
         // White text on black gives coverage c. Put it over a 0xAA black backdrop.
         BYTE* p = static_cast<BYTE*>(bits);
-        for (size_t i = 0; i < (size_t)width * height; ++i, p += 4) {
+        for (size_t i = 0; i < (size_t)width * finalHeight; ++i, p += 4) {
             const unsigned c = p[1];
             p[0] = p[1] = p[2] = (BYTE)c;
             p[3] = (BYTE)(c + 0xAA * (255 - c) / 255);
         }
-        POINT to = { g.x, g.y }, from = { 0, 0 };
-        SIZE size = { width, height };
+        POINT to = { g.x, top }, from = { 0, 0 };
+        SIZE size = { width, finalHeight };
         BLENDFUNCTION blend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
         ok = UpdateLayeredWindow(o.window, nullptr, &to, &size, dc, &from, 0,
                                  &blend, ULW_ALPHA) != FALSE;
@@ -1293,11 +1451,17 @@ static bool Render(Overlay& o, const XmpGeometry& g)
     SelectObject(dc, oldFont);
     DeleteObject(font);
     DeleteDC(dc);
+    if (ok) {
+        o.shown = { g.x, top, width, finalHeight, g.divider };
+        o.budget = g.h;
+        o.dpi = dpi;
+    }
     return ok;
 }
 
 static void Refresh(Overlay& o)
 {
+    const XmpDpiScope aware;
     if (IsZip(o.path.c_str())) { // follow page changes
         const long long entry = XmpShownEntry(o.viewer);
         if (entry != o.entry) {
@@ -1321,20 +1485,26 @@ static void Refresh(Overlay& o)
         ShowWindow(o.window, SW_HIDE);
         return;
     }
+    const RECT mon = XmpMonitorRect(o.viewer);
+    const UINT dpi = XmpDpi(o.viewer);
     const XmpGeometry g =
-        ResolveGeometry(o.viewer, o.drag ? o.live : CurrentLayout());
-    if (o.dirty || g.w != o.shown.w || g.h != o.shown.h ||
+        o.drag ? o.live : ResolveGeometry(o.viewer, CurrentLayout());
+    if (o.dirty || dpi != o.dpi || g.w != o.shown.w || g.h != o.budget ||
         g.divider != o.shown.divider) {
-        if (!Render(o, g)) {
+        if (!Render(o, g, mon, dpi)) {
+            o.dirty = true;
             ShowWindow(o.window, SW_HIDE);
             return;
         }
-        o.shown = g;
         o.dirty = false;
-    } else if (g.x != o.shown.x || g.y != o.shown.y) { // a move needs no repaint
-        SetWindowPos(o.window, nullptr, g.x, g.y, 0, 0,
-                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        o.shown = g;
+    } else { // a move needs no repaint
+        const int y = XmpClamp(g.y, mon.top, mon.bottom - o.shown.h);
+        if (g.x != o.shown.x || y != o.shown.y) {
+            SetWindowPos(o.window, nullptr, g.x, y, 0, 0,
+                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            o.shown.x = g.x;
+            o.shown.y = y;
+        }
     }
     const bool top = (GetWindowLongPtrW(root, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
     const bool mine = (GetWindowLongPtrW(o.window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
@@ -1344,42 +1514,49 @@ static void Refresh(Overlay& o)
     if (!IsWindowVisible(o.window)) ShowWindow(o.window, SW_SHOWNOACTIVATE);
 }
 
+// Always computed from the drag's start, so repeated or merged events are harmless.
 static void DragUpdate(Overlay& o)
 {
+    const XmpDpiScope aware;
     POINT p = {};
-    if (!GetCursorPos(&p)) return;
+    if (!o.drag || !GetCursorPos(&p)) return;
     const int dx = p.x - o.anchor.x, dy = p.y - o.anchor.y;
+    const RECT m = XmpMonitorRect(o.viewer);
     XmpGeometry g = o.start;
+    const int minW = std::min(XmpPx(kMinWidth, o.dragDpi), g.w);
+    const int minCol = std::min(XmpPx(kMinColumn, o.dragDpi), minW / 2);
     if (o.drag == kZoneMove) {
-        g.x += dx;
-        g.y += dy;
+        g.x = XmpClamp(g.x + dx, m.left, m.right - g.w);
+        g.y = XmpClamp(g.y + dy, m.top, m.bottom - o.shown.h);
     } else if (o.drag == kZoneLeft) { // the right edge stays put
-        const int d = std::min(dx, g.w - kMinWidth);
-        g.x += d;
-        g.w -= d;
+        const int right = g.x + g.w;
+        g.x = XmpClamp(g.x + dx, m.left, right - minW);
+        g.w = right - g.x;
     } else if (o.drag == kZoneRight) {
-        g.w = std::max(kMinWidth, g.w + dx);
+        g.w = XmpClamp(g.w + dx, minW, m.right - g.x);
     } else if (o.drag == kZoneDivider) {
-        g.divider = std::max(kMinColumn,
-                             std::min(g.divider + dx, g.w - kMinColumn));
+        g.divider += dx;
     }
-    const RECT area = TargetArea(o.viewer);
-    o.live = { true, true, true, (int)(g.x - area.left), (int)(g.y - area.top),
-               g.w, g.h, g.divider };
-    Refresh(o);
+    g.divider = XmpClamp(g.divider, minCol, g.w - minCol);
+    o.live = g;
+    Refresh(o); // updates o.shown at once
 }
 
 // The window is click-through except while the cursor is on an interactive zone.
 // HTTRANSPARENT alone cannot pass clicks to other threads or processes.
 static void PollMouse(Overlay& o)
 {
-    if (o.drag) {
-        if (PrimaryDown()) DragUpdate(o);
-        else EndDrag(o);
+    const XmpDpiScope aware;
+    const LONG_PTR style = GetWindowLongPtrW(o.window, GWL_EXSTYLE);
+    if (o.drag) { // never click-through during a drag
+        if (style & WS_EX_TRANSPARENT)
+            SetWindowLongPtrW(o.window, GWL_EXSTYLE,
+                              style & ~(LONG_PTR)WS_EX_TRANSPARENT);
+        DragUpdate(o);
+        if (!PrimaryDown()) EndDrag(o);
         return;
     }
     if (PrimaryDown()) return; // do not interfere with a press or drag elsewhere
-    const LONG_PTR style = GetWindowLongPtrW(o.window, GWL_EXSTYLE);
     const LONG_PTR wanted = HitZone(o) != kZoneNone
         ? style & ~(LONG_PTR)WS_EX_TRANSPARENT
         : style | WS_EX_TRANSPARENT;
@@ -1402,6 +1579,10 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             case kRefresh:
                 Refresh(*o);
                 return 0;
+            case 0x02E0: // WM_DPICHANGED
+                o->dirty = true;
+                PostMessageW(hwnd, kRefresh, 0, 0);
+                return 0;
             case WM_SETCURSOR: {
                 const int zone = o->drag ? o->drag : HitZone(*o);
                 if (!zone) break;
@@ -1409,8 +1590,14 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return TRUE;
             }
             case WM_LBUTTONDOWN: {
-                const int zone = HitZone(*o);
-                if (zone) BeginDrag(*o, zone);
+                // Use the press position, not where the cursor has moved to since.
+                POINT at = { (short)LOWORD(lp), (short)HIWORD(lp) };
+                ClientToScreen(hwnd, &at);
+                const int zone = HitZoneAt(*o, at);
+                if (zone) {
+                    BeginDrag(*o, zone, at);
+                    DragUpdate(*o);
+                }
                 return 0;
             }
             case WM_MOUSEMOVE:
@@ -1420,7 +1607,7 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 return 0;
             case WM_LBUTTONUP:
-                if (o->drag) DragUpdate(*o);
+                DragUpdate(*o);
                 EndDrag(*o);
                 return 0;
             case WM_CAPTURECHANGED:
@@ -1436,6 +1623,7 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 // Creates the overlay, or recreates it if the viewer moved to another frame.
 static void EnsureWindow(Overlay& o)
 {
+    const XmpDpiScope aware; // a window keeps the awareness it was created with
     const HWND root = GetAncestor(o.viewer, GA_ROOT);
     if (o.window && GetWindow(o.window, GW_OWNER) == root) return;
     if (o.window) DestroyWindow(o.window);
