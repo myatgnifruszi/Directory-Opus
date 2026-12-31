@@ -1,0 +1,947 @@
+// XMP_OVERLAY_ONLY: draws the XMP dialog over viewer.dll; decodes no media.
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#define NOMINMAX
+#define _WIN32_WINNT 0x0A00
+
+#include <windows.h>
+#include <objbase.h>
+#include <commctrl.h>
+#include <shlobj.h>
+#include <shlwapi.h>
+#include <stdint.h>
+#include <string.h>
+#include <algorithm>
+#include <initializer_list>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+extern "C" {
+#include "viewer plugins.h"
+}
+
+#define PLUGIN_EXPORT extern "C" __declspec(dllexport)
+
+static HINSTANCE g_module;
+typedef std::shared_ptr<std::vector<BYTE>> Bytes;
+
+struct Lock {
+    CRITICAL_SECTION& cs;
+    explicit Lock(CRITICAL_SECTION& s) : cs(s) { EnterCriticalSection(&cs); }
+    ~Lock() { LeaveCriticalSection(&cs); }
+};
+struct GlobalMutex {
+    CRITICAL_SECTION cs;
+    GlobalMutex() { InitializeCriticalSection(&cs); }
+};
+
+static bool HasExt(const wchar_t* path, std::initializer_list<const wchar_t*> list)
+{
+    const wchar_t* ext = PathFindExtensionW(path);
+    for (const wchar_t* e : list)
+        if (lstrcmpiW(ext, e) == 0) return true;
+    return false;
+}
+static bool IsZip(const wchar_t* p) { return HasExt(p, { L".zip" }); }
+static bool IsPdf(const wchar_t* p) { return HasExt(p, { L".pdf" }); }
+static bool IsMedia(const wchar_t* p)
+{
+    return HasExt(p, { L".mp4", L".m4v", L".m4a", L".mov", L".mkv", L".webm", L".avi",
+                       L".wmv", L".wma", L".asf", L".flv", L".mpg", L".mpeg", L".ts",
+                       L".m2ts", L".mts", L".mp3", L".aac", L".flac", L".wav", L".ogg",
+                       L".opus", L".aif", L".aiff", L".3gp" });
+}
+
+static HANDLE OpenShared(const wchar_t* path, DWORD flags)
+{
+    return CreateFileW(path, GENERIC_READ,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       nullptr, OPEN_EXISTING, flags, nullptr);
+}
+
+static Bytes ReadFileBytes(const wchar_t* path) // small files only (xmp.txt)
+{
+    const HANDLE f = OpenShared(path, FILE_ATTRIBUTE_NORMAL);
+    if (f == INVALID_HANDLE_VALUE) return nullptr;
+    Bytes data;
+    LARGE_INTEGER n = {};
+    DWORD got = 0;
+    if (GetFileSizeEx(f, &n) && n.QuadPart > 0 && n.QuadPart <= 1024 * 1024) {
+        data = std::make_shared<std::vector<BYTE>>((size_t)n.QuadPart);
+        if (!ReadFile(f, data->data(), (DWORD)n.QuadPart, &got, nullptr)) data.reset();
+        else data->resize(got);
+    }
+    CloseHandle(f);
+    return data;
+}
+
+template <class T>
+static void Bind(HMODULE dll, T& fn, const char* name)
+{
+    fn = dll ? reinterpret_cast<T>(reinterpret_cast<void*>(GetProcAddress(dll, name)))
+             : nullptr;
+}
+
+static HMODULE LoadExiv2()
+{
+    wchar_t module[32768] = {};
+    GetModuleFileNameW(g_module, module, 32768);
+    std::wstring path = module;
+    path.erase(path.find_last_of(L"\\/") + 1);
+    path += L"codec\\exiv2.dll";
+    return LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+}
+
+// ================================================================ XMP (exiv2.dll)
+// Runtime bridge to the MSVC x64 build of Exiv2 0.28.x. No headers or import libraries.
+
+#ifndef __x86_64__
+#error The exiv2 bridge supports x64 MinGW only.
+#endif
+
+// Calls fn(arg). Returns 0 if any exception escapes it. MinGW's catch(...) cannot
+// handle MSVC exceptions, so this uses a Windows SEH scope table directly.
+extern "C" int XvGuard(void (*fn)(void*), void* arg);
+asm(".text\n"
+    ".p2align 4\n"
+    ".globl XvGuard\n"
+    ".def XvGuard; .scl 2; .type 32; .endef\n"
+    ".seh_proc XvGuard\n"
+    "XvGuard:\n"
+    "  subq $40, %rsp\n"
+    "  .seh_stackalloc 40\n"
+    "  .seh_endprologue\n"
+    ".Lxv_try:\n"
+    "  movq %rcx, %rax\n"
+    "  movq %rdx, %rcx\n"
+    "  call *%rax\n"
+    "  nop\n"
+    ".Lxv_end:\n"
+    "  movl $1, %eax\n"
+    "  addq $40, %rsp\n"
+    "  ret\n"
+    ".Lxv_fail:\n"
+    "  xorl %eax, %eax\n"
+    "  addq $40, %rsp\n"
+    "  ret\n"
+    "  .seh_handler __C_specific_handler, @except\n"
+    "  .seh_handlerdata\n"
+    "  .long 1\n"
+    "  .rva .Lxv_try, .Lxv_end\n"
+    "  .long 1\n"
+    "  .rva .Lxv_fail\n"
+    "  .text\n"
+    "  .seh_endproc\n");
+
+// MSVC release-mode std::string.
+struct XvString {
+    union { char buf[16]; char* ptr; };
+    size_t size, cap;
+};
+static_assert(sizeof(XvString) == 32, "MSVC std::string ABI");
+
+struct XvCall {
+    void* fn;
+    void* self;
+    XvString* text;
+    const uint8_t* data;
+    size_t size;
+    void* result;
+    unsigned version;
+};
+
+// Thunks hold no objects with destructors, so unwinding through them is harmless.
+static void XvVersion(void* p)
+{
+    XvCall& c = *static_cast<XvCall*>(p);
+    c.version = reinterpret_cast<unsigned (*)()>(c.fn)();
+}
+static void XvOpen(void* p) // static function returning unique_ptr: hidden result first
+{
+    XvCall& c = *static_cast<XvCall*>(p);
+    typedef void* (*Fn)(void**, const uint8_t*, size_t);
+    reinterpret_cast<Fn>(c.fn)(&c.result, c.data, c.size);
+}
+static void XvReadMetadata(void* p) // Image vtable: 0 destructor, 1 print, 2 read
+{
+    XvCall& c = *static_cast<XvCall*>(p);
+    void** table = *static_cast<void***>(c.self);
+    reinterpret_cast<void (*)(void*)>(table[2])(c.self);
+}
+static void XvDestroy(void* p) // MSVC deleting destructor, inside the DLL's heap
+{
+    XvCall& c = *static_cast<XvCall*>(p);
+    void** table = *static_cast<void***>(c.self);
+    reinterpret_cast<void (*)(void*, unsigned)>(table[0])(c.self, 1);
+}
+static void XvGetXmp(void* p)
+{
+    XvCall& c = *static_cast<XvCall*>(p);
+    c.result = reinterpret_cast<void* (*)(void*)>(c.fn)(c.self);
+}
+static void XvGetText(void* p) // member returning std::string: this, then result
+{
+    XvCall& c = *static_cast<XvCall*>(p);
+    reinterpret_cast<void (*)(void*, XvString*)>(c.fn)(c.self, c.text);
+}
+
+typedef std::vector<std::pair<std::string, std::string>> XvPairs; // key, value (UTF-8)
+
+class Exiv2Api {
+    void* open = nullptr;
+    void* xmpData = nullptr;
+    void* key = nullptr;
+    void* toString = nullptr;
+    void (*release)(void*) = nullptr;
+
+    // Finds the one export with this decorated-name prefix and suffix.
+    static void* Find(HMODULE dll, const char* prefix, const char* suffix)
+    {
+        const BYTE* base = reinterpret_cast<const BYTE*>(dll);
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+        const IMAGE_DATA_DIRECTORY& dir =
+            nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+        if (!dir.VirtualAddress) return nullptr;
+        const auto* exports =
+            reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + dir.VirtualAddress);
+        const DWORD* names =
+            reinterpret_cast<const DWORD*>(base + exports->AddressOfNames);
+        const size_t head = strlen(prefix), tail = strlen(suffix);
+        const char* found = nullptr;
+        for (DWORD i = 0; i < exports->NumberOfNames; ++i) {
+            const char* name = reinterpret_cast<const char*>(base + names[i]);
+            const size_t n = strlen(name);
+            if (n < head + tail || strncmp(name, prefix, head) ||
+                strcmp(name + n - tail, suffix))
+                continue;
+            if (found) return nullptr; // ambiguous
+            found = name;
+        }
+        return found ? reinterpret_cast<void*>(GetProcAddress(dll, found)) : nullptr;
+    }
+
+    std::string Text(void* fn, void* datum) const
+    {
+        XvString s = {};
+        XvCall c = {};
+        c.fn = fn;
+        c.self = datum;
+        c.text = &s;
+        if (!XvGuard(XvGetText, &c)) return std::string();
+        char* heap = s.cap > 15 ? s.ptr : nullptr;
+        std::string result(heap ? heap : s.buf, s.size);
+        if (heap) { // MSVC over-aligns blocks of 4096 bytes or more
+            if (s.cap + 1 >= 4096) heap = reinterpret_cast<char**>(heap)[-1];
+            release(heap);
+        }
+        return result;
+    }
+
+public:
+    bool ok = false;
+
+    Exiv2Api()
+    {
+        const HMODULE dll = LoadExiv2();
+        if (!dll) return;
+        XvCall version = {};
+        version.fn = Find(dll, "?versionNumber@Exiv2@@YA", "XZ");
+        if (!version.fn || !XvGuard(XvVersion, &version) ||
+            (version.version >> 8) != 0x001C) // 0.28.x only
+            return;
+        open = Find(dll, "?open@ImageFactory@Exiv2@@SA", "PEBE_K@Z");
+        xmpData = Find(dll, "?xmpData@Image@Exiv2@@UEAA", "XZ");
+        key = Find(dll, "?key@Xmpdatum@Exiv2@@UEBA", "XZ");
+        toString = Find(dll, "?toString@Xmpdatum@Exiv2@@UEBA", "XZ");
+        Bind(GetModuleHandleW(L"ucrtbase.dll"), release, "free");
+        ok = open && xmpData && key && toString && release;
+    }
+
+    // Parses an image or XMP packet held in memory.
+    bool Read(const uint8_t* data, size_t size, XvPairs& out) const
+    {
+        if (!ok || !data || !size) return false;
+        XvCall c = {};
+        c.fn = open;
+        c.data = data;
+        c.size = size;
+        if (!XvGuard(XvOpen, &c) || !c.result) return false;
+
+        struct Owner {
+            XvCall call;
+            ~Owner() { XvGuard(XvDestroy, &call); }
+        } image = { {} };
+        image.call.self = c.result;
+        if (!XvGuard(XvReadMetadata, &image.call)) return false;
+
+        XvCall x = {};
+        x.fn = xmpData;
+        x.self = image.call.self;
+        if (!XvGuard(XvGetXmp, &x) || !x.result) return false;
+
+        // XmpData starts with std::vector<Xmpdatum>; Xmpdatum is {vtable, pimpl}.
+        struct Range { BYTE* first; BYTE* last; BYTE* end; };
+        const Range r = *static_cast<const Range*>(x.result);
+        const size_t stride = 2 * sizeof(void*);
+        if ((size_t)(r.last - r.first) % stride) return false;
+        for (BYTE* p = r.first; p != r.last; p += stride) {
+            if (*reinterpret_cast<void**>(p) != *reinterpret_cast<void**>(r.first))
+                return false; // layout is not what was expected
+            std::string name = Text(key, p);
+            if (!name.empty()) out.emplace_back(std::move(name), Text(toString, p));
+        }
+        return true;
+    }
+};
+
+static const Exiv2Api& GetExiv2()
+{
+    static Exiv2Api api;
+    return api;
+}
+
+// ---- Raw packet search, for containers Exiv2 does not parse
+
+struct XvScan {
+    const uint8_t* data;
+    size_t from, to;
+    bool pdf;
+    size_t begin, length;
+    bool marked;
+};
+
+static void XvScanPackets(void* p) // guarded: mapped files can raise in-page errors
+{
+    XvScan& s = *static_cast<XvScan*>(p);
+    static const char open[] = "<x:xmpmeta", close[] = "</x:xmpmeta>", mark[] = "/Metadata";
+    const uint8_t* const end = s.data + s.to;
+    for (const uint8_t* at = s.data + s.from; at < end;) {
+        const uint8_t* a = std::search(at, end, open, open + 10);
+        if (a == end) return;
+        const uint8_t* b = std::search(a, end, close, close + 12);
+        if (b == end) return;
+        b += 12;
+        const uint8_t* before = a - std::min<size_t>(512, a - s.data);
+        const bool marked = s.pdf && std::search(before, a, mark, mark + 9) != a;
+        // PDF: the newest metadata stream wins. Others: the first packet.
+        if ((size_t)(b - a) <= 4u * 1024 * 1024 && (marked || !s.marked)) {
+            s.begin = a - s.data;
+            s.length = b - a;
+            s.marked = marked;
+            if (!s.pdf) return;
+        }
+        at = b;
+    }
+}
+
+struct XvCopy { void* to; const void* from; size_t size; };
+static void XvCopyBytes(void* p)
+{
+    XvCopy& c = *static_cast<XvCopy*>(p);
+    memcpy(c.to, c.from, c.size);
+}
+
+// Searches the head and tail only, so large videos do not stall the window.
+static std::string FindPacket(const uint8_t* data, size_t size, bool pdf)
+{
+    const size_t window = (pdf ? 32u : 8u) * 1024 * 1024;
+    XvScan s = { data, 0, std::min(size, window * (pdf && size <= 2 * window ? 2 : 1)),
+                 pdf, 0, 0, false };
+    if (!XvGuard(XvScanPackets, &s)) return std::string();
+    if (s.to < size && (pdf || !s.length)) {
+        s.from = std::max(s.to, size - std::min(size, window));
+        s.to = size;
+        if (!XvGuard(XvScanPackets, &s)) return std::string();
+    }
+    std::string packet(s.length, ' ');
+    XvCopy copy = { &packet[0], data + s.begin, s.length };
+    if (!s.length || !XvGuard(XvCopyBytes, &copy)) return std::string();
+    return packet;
+}
+
+// ---- Field selection
+
+struct XmpField { std::wstring label, value; };
+typedef std::shared_ptr<const std::vector<XmpField>> XmpList;
+
+static std::wstring XmpWide(const std::string& s)
+{
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring w((size_t)std::max(0, n), L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n);
+    return w;
+}
+
+static void XmpReplace(std::string& s, const char* from, const char* to)
+{
+    const size_t a = strlen(from), b = strlen(to);
+    for (size_t p = s.find(from); p != std::string::npos; p = s.find(from, p + b))
+        s.replace(p, a, to);
+}
+
+static std::string XmpClean(std::string v)
+{
+    if (v.compare(0, 6, "lang=\"") == 0) { // LangAlt: keep the default (first) text
+        const size_t p = v.find("\" ", 6);
+        if (p != std::string::npos) v.erase(0, p + 2);
+        const size_t next = v.find(", lang=\"");
+        if (next != std::string::npos) v.erase(next);
+    }
+    XmpReplace(v, "<br>", "\n");
+    XmpReplace(v, "\r\n", "\n");
+    XmpReplace(v, "\r", "\n");
+    const size_t a = v.find_first_not_of(" \t\n");
+    if (a == std::string::npos) return std::string();
+    v = v.substr(a, v.find_last_not_of(" \t\n") - a + 1);
+    // "YYYY:MM:DD " -> "YYYY-MM-DDT"
+    bool date = v.size() > 10 && v[4] == ':' && v[7] == ':' && v[10] == ' ';
+    for (int i : { 0, 1, 2, 3, 5, 6, 8, 9 }) date = date && v[i] >= '0' && v[i] <= '9';
+    if (date) {
+        v[4] = v[7] = '-';
+        v[10] = 'T';
+    }
+    return v;
+}
+
+static std::string XmpLeaf(const std::string& key)
+{
+    const size_t slash = key.rfind('/');
+    size_t p = slash == std::string::npos ? key.rfind('.') : key.find(':', slash);
+    if (p == std::string::npos) p = slash;
+    std::string leaf = key.substr(p + 1);
+    if (!leaf.empty() && leaf.back() == ']') leaf.erase(leaf.rfind('['));
+    return leaf;
+}
+
+static XmpList XmpSelect(const XvPairs& raw, const std::vector<std::string>& wanted)
+{
+    std::vector<std::vector<size_t>> hits(wanted.size());
+    std::vector<char> used(raw.size(), 0);
+    std::vector<std::string> values(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        values[i] = XmpClean(raw[i].second);
+        // Qualifiers and empty struct parents are not shown.
+        used[i] = values[i].empty() || raw[i].first.find('?') != std::string::npos ||
+                  values[i].compare(0, 5, "type=") == 0;
+    }
+    for (size_t w = 0; w < wanted.size(); ++w) { // exact keys and struct members
+        const std::string& k = wanted[w];
+        for (size_t i = 0; i < raw.size(); ++i) {
+            const std::string& have = raw[i].first;
+            if (!used[i] && have.size() >= k.size() &&
+                StrCmpNIA(have.c_str(), k.c_str(), (int)k.size()) == 0 &&
+                (have.size() == k.size() || have[k.size()] == '/' || have[k.size()] == '[')) {
+                hits[w].push_back(i);
+                used[i] = 1;
+            }
+        }
+    }
+    for (size_t w = 0; w < wanted.size(); ++w) { // short tag name fallback
+        if (!hits[w].empty()) continue;
+        const std::string name = XmpLeaf(wanted[w]);
+        for (size_t i = 0; i < raw.size(); ++i) {
+            if (!used[i] && raw[i].first.find('/') == std::string::npos &&
+                lstrcmpiA(XmpLeaf(raw[i].first).c_str(), name.c_str()) == 0) {
+                hits[w].push_back(i);
+                used[i] = 1;
+                break;
+            }
+        }
+    }
+    auto fields = std::make_shared<std::vector<XmpField>>();
+    for (const auto& group : hits)
+        for (size_t i : group) {
+            std::wstring label = XmpWide(XmpLeaf(raw[i].first));
+            if (!label.empty()) CharUpperBuffW(&label[0], 1);
+            fields->push_back({ label, XmpWide(values[i]) });
+        }
+    return fields;
+}
+
+// ---- Configuration and cache
+
+struct XmpStore {
+    GlobalMutex mutex; // also serializes every exiv2 call
+    std::vector<std::string> wanted;
+    std::wstring file;
+    unsigned long long stamp = 0;
+    bool loaded = false;
+    std::unordered_map<std::wstring, XmpList> cache;
+};
+
+static unsigned long long XmpStamp(const std::wstring& path)
+{
+    WIN32_FILE_ATTRIBUTE_DATA a = {};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a)) return 0;
+    return ((unsigned long long)a.ftLastWriteTime.dwHighDateTime << 32) |
+           a.ftLastWriteTime.dwLowDateTime;
+}
+
+static void XmpReload(XmpStore& store)
+{
+    wchar_t module[32768] = {};
+    GetModuleFileNameW(g_module, module, 32768);
+    std::wstring folder = module;
+    folder.erase(folder.find_last_of(L"\\/") + 1);
+    std::wstring file = folder + L"xmp.txt";
+    unsigned long long stamp = XmpStamp(file);
+    if (!stamp) {
+        file = folder + L"codec\\xmp.txt";
+        stamp = XmpStamp(file);
+    }
+    if (store.loaded && file == store.file && stamp == store.stamp) return;
+
+    std::string text =
+        "Xmp.dc.Creator\nXmp.Iptc4xmpCore.CreatorContactInfo\n"
+        "Xmp.iptcExt.CreatorIdentifier\nXmp.dc.Date\nXmp.dc.Language\n"
+        "Xmp.dc.Source\nXmp.dc.Subject\nXmp.dc.Title\nXmp.dc.Type\n";
+    if (stamp) {
+        const Bytes bytes = ReadFileBytes(file.c_str());
+        text = bytes ? std::string(bytes->begin(), bytes->end()) : std::string();
+    }
+    if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);
+
+    store.wanted.clear();
+    for (size_t p = 0; p < text.size();) {
+        size_t end = text.find('\n', p);
+        if (end == std::string::npos) end = text.size();
+        std::string line = text.substr(p, end - p);
+        p = end + 1;
+        const size_t a = line.find_first_not_of(" \t\r");
+        if (a == std::string::npos || line[a] == '#' || line[a] == ';') continue;
+        line = line.substr(a, line.find_last_not_of(" \t\r") - a + 1);
+        XmpReplace(line, "Xmp.Iptc4xmpCore.", "Xmp.iptc.");
+        XmpReplace(line, "Xmp.Iptc4xmpExt.", "Xmp.iptcExt.");
+        store.wanted.push_back(line);
+    }
+    store.file = file;
+    store.stamp = stamp;
+    store.loaded = true;
+    store.cache.clear();
+}
+
+// Read-only view of a whole file; pages are loaded only when touched.
+struct XmpMapping {
+    HANDLE file, mapping = nullptr;
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+
+    explicit XmpMapping(const wchar_t* path)
+        : file(OpenShared(path, FILE_ATTRIBUTE_NORMAL))
+    {
+        LARGE_INTEGER n = {};
+        if (file == INVALID_HANDLE_VALUE || !GetFileSizeEx(file, &n) || n.QuadPart <= 0)
+            return;
+        mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (mapping)
+            data = static_cast<const uint8_t*>(
+                MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
+        if (data) size = (size_t)n.QuadPart;
+    }
+    ~XmpMapping()
+    {
+        if (data) UnmapViewOfFile(data);
+        if (mapping) CloseHandle(mapping);
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    }
+    XmpMapping(const XmpMapping&) = delete;
+    XmpMapping& operator=(const XmpMapping&) = delete;
+};
+
+static void XmpParse(const uint8_t* data, size_t size, const wchar_t* name, XvPairs& raw)
+{
+    if (!data || !size) return;
+    const Exiv2Api& api = GetExiv2();
+    if (!IsPdf(name) && !IsMedia(name) && api.Read(data, size, raw) && !raw.empty())
+        return;
+    raw.clear();
+    std::string packet = FindPacket(data, size, IsPdf(name));
+    if (packet.empty()) return;
+    packet.append(128, ' '); // Exiv2's XMP type test needs at least 80 bytes
+    api.Read(reinterpret_cast<const uint8_t*>(packet.data()), packet.size(), raw);
+}
+
+// ================================================================ Lookup
+
+static XmpList LookupXmp(const std::wstring& path)
+{
+    static XmpStore store;
+    Lock lock(store.mutex.cs);
+    XmpReload(store);
+    if (store.wanted.empty() || IsZip(path.c_str())) return nullptr;
+    if (!GetExiv2().ok)
+        return std::make_shared<std::vector<XmpField>>(std::vector<XmpField>{
+            { L"XMP", L"codec\\exiv2.dll did not load (needs 0.28.x MSVC x64)" } });
+
+    const std::wstring id = path + L"|" + std::to_wstring(XmpStamp(path));
+    const auto found = store.cache.find(id);
+    if (found != store.cache.end()) return found->second;
+
+    XvPairs raw;
+    {
+        const XmpMapping map(path.c_str());
+        XmpParse(map.data, map.size, path.c_str(), raw);
+    }
+    const XmpList list = XmpSelect(raw, store.wanted);
+    if (store.cache.size() >= 500) store.cache.clear();
+    store.cache.emplace(id, list);
+    return list;
+}
+
+// ================================================================ Overlay window
+
+static const wchar_t kViewerClass[] = L"Viewer"; // the class viewer.dll registers
+static const wchar_t kOverlayClass[] = L"XmpOverlay";
+static const wchar_t kProp[] = L"XmpOverlayState";
+static const UINT kRefresh = WM_APP + 1;
+
+struct Overlay {
+    HWND viewer = nullptr, window = nullptr;
+    std::wstring path;
+    XmpList list;
+    bool pending = false, pressed = false, dirty = false;
+    RECT drawn = {}; // the area the current bitmap was laid out for
+};
+
+static bool HasClass(HWND hwnd, const wchar_t* wanted)
+{
+    wchar_t name[64] = {};
+    return GetClassNameW(hwnd, name, 64) && lstrcmpiW(name, wanted) == 0;
+}
+
+// The whole monitor for the standalone viewer, else the viewer pane.
+static RECT TargetArea(HWND viewer)
+{
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(MonitorFromWindow(viewer, MONITOR_DEFAULTTONEAREST), &mi);
+    RECT area = mi.rcMonitor;
+    if (!HasClass(GetAncestor(viewer, GA_ROOT), L"dopus.viewpicframe"))
+        GetWindowRect(viewer, &area);
+    return area;
+}
+
+static bool Render(Overlay& o, const RECT& area)
+{
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(MonitorFromWindow(o.viewer, MONITOR_DEFAULTTONEAREST), &mi);
+    const int monitor = mi.rcMonitor.right - mi.rcMonitor.left;
+    const int width = std::min<int>(std::max(240, monitor * 30 / 100),
+                                    area.right - area.left);
+    const int maxHeight = area.bottom - area.top;
+    const int label = width * 23 / 100, valueX = label + 8;
+    if (width <= valueX || maxHeight <= 0) return false;
+
+    NONCLIENTMETRICSW ncm = {};
+    ncm.cbSize = sizeof(ncm);
+    if (!SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0))
+        return false;
+    ncm.lfMessageFont.lfQuality = ANTIALIASED_QUALITY; // gray coverage, no color fringes
+    HFONT font = CreateFontIndirectW(&ncm.lfMessageFont);
+    HDC dc = CreateCompatibleDC(nullptr);
+    HGDIOBJ oldFont = SelectObject(dc, font);
+    TEXTMETRICW tm = {};
+    GetTextMetricsW(dc, &tm);
+    const int line = std::max<int>(1, tm.tmHeight);
+    const UINT wrap = DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL;
+
+    const std::vector<XmpField>& fields = *o.list;
+    std::vector<int> lines;
+    std::vector<char> cut(fields.size(), 0);
+    long long total = 0;
+    for (const XmpField& f : fields) {
+        RECT r = { 0, 0, width - valueX, 0 };
+        DrawTextW(dc, f.value.c_str(), -1, &r, wrap | DT_CALCRECT);
+        lines.push_back(std::max<int>(1, (r.bottom + line - 1) / line));
+        total += (long long)lines.back() * line;
+    }
+    while (total > maxHeight) {
+        const auto tallest = std::max_element(lines.begin(), lines.end());
+        if (tallest == lines.end() || *tallest <= 1) break;
+        --*tallest;
+        cut[tallest - lines.begin()] = 1;
+        total -= line;
+    }
+    const int height = (int)std::min<long long>(total, maxHeight);
+
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
+    bmi.bmiHeader.biWidth = width;
+    bmi.bmiHeader.biHeight = -height;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HBITMAP bitmap = height > 0
+        ? CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    bool ok = false;
+    if (bitmap) {
+        HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 255, 255));
+        int y = 0;
+        for (size_t i = 0; i < fields.size() && y < height; ++i) {
+            const int h = lines[i] * line;
+            RECT left = { 0, y, label, y + line };
+            RECT right = { valueX, y, width, y + h };
+            DrawTextW(dc, fields[i].label.c_str(), -1, &left,
+                      DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            DrawTextW(dc, fields[i].value.c_str(), -1, &right,
+                      wrap | (cut[i] ? DT_END_ELLIPSIS : 0));
+            y += h;
+        }
+        GdiFlush();
+        // White text on black gives coverage c. Put it over a 0xAA black backdrop.
+        BYTE* p = static_cast<BYTE*>(bits);
+        for (size_t i = 0; i < (size_t)width * height; ++i, p += 4) {
+            const unsigned c = p[1];
+            p[0] = p[1] = p[2] = (BYTE)c;
+            p[3] = (BYTE)(c + 0xAA * (255 - c) / 255);
+        }
+        POINT to = { area.left, area.top }, from = { 0, 0 };
+        SIZE size = { width, height };
+        BLENDFUNCTION blend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        ok = UpdateLayeredWindow(o.window, nullptr, &to, &size, dc, &from, 0,
+                                 &blend, ULW_ALPHA) != FALSE;
+        SelectObject(dc, oldBitmap);
+        DeleteObject(bitmap);
+    }
+    SelectObject(dc, oldFont);
+    DeleteObject(font);
+    DeleteDC(dc);
+    return ok;
+}
+
+static void Refresh(Overlay& o)
+{
+    if (o.pending) {
+        o.pending = false;
+        o.list = LookupXmp(o.path);
+        o.dirty = true;
+        wchar_t text[64];
+        wsprintfW(text, L"[xmp] fields: %u\n",
+                  o.list ? (unsigned)o.list->size() : 0u);
+        OutputDebugStringW(text);
+    }
+    const HWND root = GetAncestor(o.viewer, GA_ROOT);
+    if (!o.list || o.list->empty() || o.pressed || !IsWindowVisible(o.viewer) ||
+        IsIconic(root)) {
+        ShowWindow(o.window, SW_HIDE);
+        return;
+    }
+    const RECT area = TargetArea(o.viewer);
+    if (o.dirty || !EqualRect(&area, &o.drawn)) {
+        if (!Render(o, area)) {
+            ShowWindow(o.window, SW_HIDE);
+            return;
+        }
+        o.drawn = area;
+        o.dirty = false;
+    }
+    const bool top = (GetWindowLongPtrW(root, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    const bool mine = (GetWindowLongPtrW(o.window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    if (top != mine)
+        SetWindowPos(o.window, top ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (!IsWindowVisible(o.window)) ShowWindow(o.window, SW_SHOWNOACTIVATE);
+}
+
+static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    Overlay* o = reinterpret_cast<Overlay*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCHITTEST) return HTTRANSPARENT;
+    if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    if (o && (msg == WM_TIMER || msg == kRefresh)) {
+        try { Refresh(*o); } catch (...) { o->list.reset(); }
+        return 0;
+    }
+    if (o && msg == WM_NCDESTROY) o->window = nullptr;
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// Creates the overlay, or recreates it if the viewer moved to another frame.
+static void EnsureWindow(Overlay& o)
+{
+    const HWND root = GetAncestor(o.viewer, GA_ROOT);
+    if (o.window && GetWindow(o.window, GW_OWNER) == root) return;
+    if (o.window) DestroyWindow(o.window);
+
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = OverlayProc;
+    wc.hInstance = g_module;
+    wc.lpszClassName = kOverlayClass;
+    RegisterClassW(&wc);
+    o.window = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+        kOverlayClass, L"", WS_POPUP, 0, 0, 0, 0, root, nullptr, g_module, nullptr);
+    if (!o.window) return;
+    SetWindowLongPtrW(o.window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&o));
+    SetTimer(o.window, 1, 100, nullptr); // follows moves, hiding and Z order
+    o.dirty = true;
+}
+
+// ================================================================ Watching viewer.dll
+
+static void OnViewerMessage(HWND hwnd, UINT msg, LPARAM lp)
+{
+    switch (msg) {
+    case DVPLUGINMSG_LOADW:
+    case DVPLUGINMSG_CLEAR:
+    case DVPLUGINMSG_CLEARFORDELETE:
+    case WM_DESTROY:
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_CAPTURECHANGED:
+        break;
+    default:
+        return;
+    }
+    if (!HasClass(hwnd, kViewerClass)) return;
+    Overlay* o = static_cast<Overlay*>(GetPropW(hwnd, kProp));
+
+    if (msg == DVPLUGINMSG_LOADW) {
+        const wchar_t* path = reinterpret_cast<const wchar_t*>(lp);
+        if (!path) return;
+        if (!o) {
+            o = new Overlay;
+            o->viewer = hwnd;
+            SetPropW(hwnd, kProp, o);
+        }
+        o->path = path;
+        o->list.reset();
+        o->pressed = false;
+        o->pending = true;
+        EnsureWindow(*o);
+        if (o->window) {
+            ShowWindow(o->window, SW_HIDE); // never show the previous file's data
+            PostMessageW(o->window, kRefresh, 0, 0); // after the picture has loaded
+        }
+        return;
+    }
+    if (!o) return;
+    if (msg == WM_DESTROY) {
+        RemovePropW(hwnd, kProp);
+        if (o->window) {
+            SetWindowLongPtrW(o->window, GWLP_USERDATA, 0);
+            DestroyWindow(o->window);
+        }
+        delete o;
+        return;
+    }
+    if (msg == WM_LBUTTONDOWN) {
+        o->pressed = true;
+        if (o->window) ShowWindow(o->window, SW_HIDE);
+        return;
+    }
+    if (msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) {
+        o->pressed = false;
+    } else { // cleared
+        o->pending = false;
+        o->list.reset();
+        if (o->window) ShowWindow(o->window, SW_HIDE);
+    }
+    if (o->window) PostMessageW(o->window, kRefresh, 0, 0);
+}
+
+static LRESULT CALLBACK SentHook(int code, WPARAM wp, LPARAM lp)
+{
+    if (code >= 0) {
+        const CWPSTRUCT* m = reinterpret_cast<const CWPSTRUCT*>(lp);
+        try { OnViewerMessage(m->hwnd, m->message, m->lParam); } catch (...) {}
+    }
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
+
+static LRESULT CALLBACK PostedHook(int code, WPARAM wp, LPARAM lp)
+{
+    if (code >= 0 && wp == PM_REMOVE) {
+        const MSG* m = reinterpret_cast<const MSG*>(lp);
+        try { OnViewerMessage(m->hwnd, m->message, m->lParam); } catch (...) {}
+    }
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
+
+// Runs on the thread that is creating the window, before it receives its first file.
+static void CALLBACK OnCreate(HWINEVENTHOOK, DWORD, HWND hwnd, LONG object, LONG child,
+                              DWORD, DWORD)
+{
+    static thread_local bool hooked = false;
+    if (hooked || !hwnd || object != OBJID_WINDOW || child != 0 ||
+        !HasClass(hwnd, kViewerClass))
+        return;
+    const DWORD thread = GetCurrentThreadId();
+    const HHOOK sent = SetWindowsHookExW(WH_CALLWNDPROC, SentHook, g_module, thread);
+    const HHOOK posted = SetWindowsHookExW(WH_GETMESSAGE, PostedHook, g_module, thread);
+    hooked = sent && posted;
+    OutputDebugStringW(hooked ? L"[xmp] viewer found\n" : L"[xmp] hook failed\n");
+}
+
+// The event hook lives as long as this thread does.
+static DWORD WINAPI Watch(void*)
+{
+    const HWINEVENTHOOK hook = SetWinEventHook(
+        EVENT_OBJECT_CREATE, EVENT_OBJECT_CREATE, g_module, OnCreate,
+        GetCurrentProcessId(), 0, WINEVENT_INCONTEXT);
+    OutputDebugStringW(hook ? L"[xmp] watching\n" : L"[xmp] watch failed\n");
+    MSG m;
+    while (GetMessageW(&m, nullptr, 0, 0) > 0) DispatchMessageW(&m);
+    return 0;
+}
+
+static void StartWatching()
+{
+    static LONG started = 0;
+    if (InterlockedExchange(&started, 1)) return;
+    HMODULE pinned = nullptr; // hooks point into this DLL, so it must stay loaded
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                       GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       reinterpret_cast<LPCWSTR>(&g_module), &pinned);
+    const HANDLE thread = CreateThread(nullptr, 0, Watch, nullptr, 0, nullptr);
+    if (thread) CloseHandle(thread);
+}
+
+// ================================================================ Plugin exports
+
+// {7E3B9A52-1C6D-4F08-B2A4-93D5E8C1A76F}
+static const GUID kPluginGuid =
+    { 0x7e3b9a52, 0x1c6d, 0x4f08, { 0xb2, 0xa4, 0x93, 0xd5, 0xe8, 0xc1, 0xa7, 0x6f } };
+
+PLUGIN_EXPORT BOOL DVP_IdentifyW(LPVIEWERPLUGININFOW info)
+{
+    if (!info) return FALSE;
+    info->dwFlags = DVPFIF_ExtensionsOnly | DVPFIF_NoThumbnails |
+                    DVPFIF_NoFileInformation;
+    info->dwVersionHigh = MAKELONG(0, 2);
+    info->dwVersionLow = 0;
+    static wchar_t extensions[] = L".xmpoverlay-none"; // claims no real files
+    info->lpszHandleExts = extensions;
+    if (info->lpszName && info->cchNameMax)
+        lstrcpynW(info->lpszName, L"XMP Overlay", info->cchNameMax);
+    info->uiMajorFileType = DVPMajorType_Image;
+    info->idPlugin = kPluginGuid;
+    StartWatching();
+    return TRUE;
+}
+
+PLUGIN_EXPORT BOOL DVP_IdentifyFileW(HWND, LPWSTR, LPVIEWERPLUGINFILEINFOW, HANDLE)
+{
+    return FALSE;
+}
+
+PLUGIN_EXPORT HWND DVP_CreateViewer(HWND, LPRECT, DWORD)
+{
+    return nullptr;
+}
+
+extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID)
+{
+    if (reason == DLL_PROCESS_ATTACH) g_module = instance;
+    return TRUE;
+}
