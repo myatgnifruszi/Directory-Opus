@@ -1,3 +1,59 @@
+#ifdef BUILD_CODEC
+// ================================================================ codec\exiv2.dll
+// C interface to Exiv2. Compiled only with -DBUILD_CODEC.
+#include <exiv2/exiv2.hpp>
+#include <stdlib.h>
+#include <string.h>
+#include <string>
+
+#define CODEC_API extern "C" __declspec(dllexport)
+
+CODEC_API int xb_init()
+{
+    try {
+        Exiv2::LogMsg::setLevel(Exiv2::LogMsg::mute);
+        return Exiv2::XmpParser::initialize() ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// Returns the XMP packet (release with xb_free), or null.
+CODEC_API char* xb_xmp(const unsigned char* data, size_t size)
+{
+    try {
+        auto image = Exiv2::ImageFactory::open(data, size);
+        image->readMetadata();
+        Exiv2::XmpData real; // without the properties Exiv2 makes up for media
+        for (const auto& d : image->xmpData()) {
+            const std::string group = d.groupName();
+            if (group != "video" && group != "audio") real.add(d);
+        }
+        std::string packet;
+        if (real.empty() || Exiv2::XmpParser::encode(packet, real) != 0)
+            return nullptr;
+        return _strdup(packet.c_str());
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+CODEC_API void xb_free(char* text) { free(text); }
+
+CODEC_API int xb_orientation(const unsigned char* data, size_t size)
+{
+    try {
+        auto image = Exiv2::ImageFactory::open(data, size);
+        image->readMetadata();
+        Exiv2::ExifData& exif = image->exifData();
+        const auto it = exif.findKey(Exiv2::ExifKey("Exif.Image.Orientation"));
+        if (it != exif.end() && it->count()) return atoi(it->toString().c_str());
+    } catch (...) {
+    }
+    return 1;
+}
+
+#else // ========================================================== xmp.dll
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -11,8 +67,6 @@
 #include <windowsx.h>
 #include <objbase.h>
 #include <propidl.h>
-#include <initguid.h>   // defines the WIC GUIDs in this translation unit
-#include <wincodec.h>
 #include <commctrl.h>
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -26,6 +80,12 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <stdlib.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+namespace Gdiplus { using std::min; using std::max; } // NOMINMAX workaround
+#include <gdiplus.h>
 
 extern "C" {
 #include "viewer plugins.h"
@@ -41,8 +101,6 @@ static const int kLabelPct = 23;        // label column, percent of the box
 static const int kGap = 8;
 static const unsigned kShade = 0xAA;    // backdrop alpha
 static const size_t kCacheEntries = 500;
-static const DWORD kQueryMs = 15000;    // a hung ExifTool is killed after this
-static const DWORD kReleaseMs = 3000;   // wait before a delete forces the file free
 static const int kSnapDivisor = 100;
 static const unsigned long long kMaxFileBytes = 1ULL << 30;
 static const long long kMaxPixels = 1LL << 28;
@@ -86,16 +144,6 @@ struct ComRelease {
 };
 template <class T> using ComPtr = std::unique_ptr<T, ComRelease>;
 
-static std::string Utf8(const std::wstring& s)
-{
-    const int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(),
-                                      nullptr, 0, nullptr, nullptr);
-    std::string out((size_t)n, '\0');
-    if (n) WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(), &out[0], n,
-                               nullptr, nullptr);
-    return out;
-}
-
 static std::wstring Wide(const std::string& s)
 {
     const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
@@ -104,17 +152,98 @@ static std::wstring Wide(const std::string& s)
     return out;
 }
 
+static bool HasExtension(const wchar_t* path, const wchar_t* const* list, size_t count)
+{
+    const wchar_t* ext = PathFindExtensionW(path);
+    for (size_t i = 0; i < count; ++i)
+        if (SameName(ext, list[i])) return true;
+    return false;
+}
+
+static bool IsVideo(const wchar_t* path)
+{
+    static const wchar_t* const known[] = { L".mp4", L".mov", L".mkv", L".avi", L".wmv" };
+    return HasExtension(path, known, sizeof(known) / sizeof(known[0]));
+}
+
 static bool IsSupportedImage(const wchar_t* path)
 {
     static const wchar_t* const known[] = {
         L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".bmp", L".dib", L".gif",
-        L".tif", L".tiff", L".webp", L".heic", L".heif", L".avif", L".jxl",
-        L".jxr", L".wdp", L".hdp" };
-    const wchar_t* ext = PathFindExtensionW(path);
-    for (const wchar_t* e : known)
-        if (SameName(ext, e)) return true;
-    return false;
+        L".tif", L".tiff" };
+    return IsVideo(path) || HasExtension(path, known, sizeof(known) / sizeof(known[0]));
 }
+
+// ================================================================ Codecs (codec\ subfolder)
+
+struct XML_ParserStruct;
+typedef XML_ParserStruct* XML_Parser;
+typedef void (__cdecl* XmlStartFn)(void*, const char*, const char**);
+typedef void (__cdecl* XmlEndFn)(void*, const char*);
+typedef void (__cdecl* XmlTextFn)(void*, const char*, int);
+
+struct Codecs {
+    XML_Parser (__cdecl* create)(const char*, char) = nullptr;
+    void (__cdecl* setUser)(XML_Parser, void*) = nullptr;
+    void (__cdecl* setElements)(XML_Parser, XmlStartFn, XmlEndFn) = nullptr;
+    void (__cdecl* setText)(XML_Parser, XmlTextFn) = nullptr;
+    int (__cdecl* parse)(XML_Parser, const char*, int, int) = nullptr;
+    void (__cdecl* destroy)(XML_Parser) = nullptr;
+    char* (__cdecl* exivXmp)(const unsigned char*, size_t) = nullptr;
+    void (__cdecl* exivFree)(char*) = nullptr;
+    int (__cdecl* exivOrientation)(const unsigned char*, size_t) = nullptr;
+    bool xml = false, exif = false;
+
+    template <class T> static bool Bind(HMODULE m, const char* name, T& fn)
+    {
+        fn = reinterpret_cast<T>(reinterpret_cast<void*>(GetProcAddress(m, name)));
+        return fn != nullptr;
+    }
+
+    Codecs()
+    {
+        std::vector<wchar_t> buffer(32768);
+        const DWORD n = GetModuleFileNameW(g_module, buffer.data(), (DWORD)buffer.size());
+        if (!n || n >= buffer.size()) return;
+        std::wstring dir(buffer.data(), n);
+        dir.erase(dir.find_last_of(L"\\/") + 1);
+        dir += L"codec\\";
+
+        // expat first, so that exiv2.dll binds to this copy.
+        const HMODULE expat = LoadLibraryExW((dir + L"libexpat.dll").c_str(), nullptr,
+                                             LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (!expat) return;
+        xml = Bind(expat, "XML_ParserCreateNS", create) &&
+              Bind(expat, "XML_SetUserData", setUser) &&
+              Bind(expat, "XML_SetElementHandler", setElements) &&
+              Bind(expat, "XML_SetCharacterDataHandler", setText) &&
+              Bind(expat, "XML_Parse", parse) &&
+              Bind(expat, "XML_ParserFree", destroy);
+
+        const HMODULE exiv = LoadLibraryExW((dir + L"exiv2.dll").c_str(), nullptr,
+                                            LOAD_WITH_ALTERED_SEARCH_PATH);
+        int (__cdecl* init)() = nullptr;
+        if (exiv)
+            exif = Bind(exiv, "xb_init", init) && Bind(exiv, "xb_xmp", exivXmp) &&
+                   Bind(exiv, "xb_free", exivFree) &&
+                   Bind(exiv, "xb_orientation", exivOrientation) && init();
+    }
+};
+
+static const Codecs& Codec()
+{
+    static const Codecs codecs;
+    return codecs;
+}
+
+// The XMP toolkit inside Exiv2 is not thread safe.
+static SRWLOCK g_exivLock = SRWLOCK_INIT;
+struct ExivLock {
+    ExivLock() { AcquireSRWLockExclusive(&g_exivLock); }
+    ~ExivLock() { ReleaseSRWLockExclusive(&g_exivLock); }
+    ExivLock(const ExivLock&) = delete;
+    ExivLock& operator=(const ExivLock&) = delete;
+};
 
 // ================================================================ XMP parsing
 
@@ -141,251 +270,311 @@ static void IsoDate(std::wstring& s)
     s[10] = L'T';
 }
 
-static FieldsPtr ParseXmp(const std::string& raw)
+static const char* const kNsRdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+static const char* const kNsXml = "http://www.w3.org/XML/1998/namespace";
+static const char* const kNsXmp = "http://ns.adobe.com/xap/1.0/";
+static const char* const kNsDc = "http://purl.org/dc/elements/1.1/";
+static const char* const kNsCore = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/";
+static const char* const kNsExt = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/";
+
+struct XmlAttr {
+    std::string ns, name, value;
+};
+struct XmlNode {
+    std::string ns, name, text;
+    std::vector<XmlAttr> attrs;
+    std::vector<XmlNode> kids;
+};
+struct XmlBuilder {
+    XmlNode root;
+    std::vector<XmlNode*> stack;
+    size_t count = 0;
+    bool failed = false;
+};
+struct XmpTag {
+    std::string ns, name;
+    std::wstring value;
+};
+typedef std::vector<XmpTag> XmpTags;
+
+static void SplitName(const char* full, std::string& ns, std::string& name)
 {
-    static const wchar_t* const wanted[] = {
-        L"xmp:Advisory", L"dc:Creator", L"iptcExt:CreatorIdentifier",
-        L"iptcCore:CreatorAddress", L"iptcCore:CreatorCity", L"iptcCore:CreatorRegion",
-        L"iptcCore:CreatorPostalCode", L"iptcCore:CreatorCountry",
-        L"iptcCore:CreatorWorkEmail", L"iptcCore:CreatorWorkTelephone",
-        L"iptcCore:CreatorWorkURL", L"dc:Date", L"dc:Description", L"dc:Identifier",
-        L"dc:Language", L"dc:Source", L"dc:Subject", L"dc:Title", L"dc:Type" };
+    const char* bar = strrchr(full, '|');
+    if (bar) ns.assign(full, bar);
+    name = bar ? bar + 1 : full;
+}
 
-    struct Tag {
-        std::wstring group, name, value;
-        bool used;
-    };
-    std::vector<Tag> tags;
-    const std::wstring text = Wide(raw);
-    for (size_t start = 0; start < text.size();) {
-        size_t end = text.find(L'\n', start);
-        if (end == std::wstring::npos) end = text.size();
-        const std::wstring line = text.substr(start, end - start);
-        start = end + 1;
-
-        if (line.compare(0, 5, L"[XMP-") != 0) continue;
-        const size_t close = line.find(L']');
-        if (close == std::wstring::npos) continue;
-        const size_t name = line.find_first_not_of(L" \t", close + 1);
-        if (name == std::wstring::npos) continue;
-        const size_t colon = line.find(L':', name);
-        if (colon == std::wstring::npos) continue;
-
-        std::wstring value = line.substr(colon + 1);
-        for (size_t p = 0; (p = value.find(L"<br>", p)) != std::wstring::npos; ++p)
-            value.replace(p, 4, L"\n");
-        value = Trim(value);
-        IsoDate(value);
-        tags.push_back({ line.substr(5, close - 5),
-                         Trim(line.substr(name, colon - name)), value, false });
-    }
-
-    auto fields = std::make_shared<Fields>();
-    for (const wchar_t* want : wanted) {
-        const std::wstring key = want;
-        const size_t colon = key.find(L':');
-        const std::wstring group = key.substr(0, colon), name = key.substr(colon + 1);
-        Tag* found = nullptr;
-        for (Tag& t : tags) // exact namespace: the last one wins
-            if (SameName(t.group.c_str(), group.c_str()) &&
-                SameName(t.name.c_str(), name.c_str()))
-                found = &t;
-        if (!found) {
-            for (Tag& t : tags) { // any namespace: the first one wins
-                if (SameName(t.name.c_str(), name.c_str())) {
-                    found = &t;
-                    break;
-                }
-            }
+// Exceptions must not pass through expat's C frames.
+static void __cdecl OnStart(void* user, const char* name, const char** attrs)
+{
+    XmlBuilder& b = *static_cast<XmlBuilder*>(user);
+    if (b.failed) return;
+    try {
+        if (b.stack.size() > 64 || ++b.count > 20000) {
+            b.failed = true;
+            return;
         }
-        if (found && !found->used) {
-            found->used = true;
-            fields->push_back({ found->name, found->value });
+        b.stack.back()->kids.emplace_back();
+        XmlNode& node = b.stack.back()->kids.back();
+        SplitName(name, node.ns, node.name);
+        for (; attrs[0]; attrs += 2) {
+            XmlAttr a;
+            SplitName(attrs[0], a.ns, a.name);
+            a.value = attrs[1];
+            node.attrs.push_back(std::move(a));
+        }
+        b.stack.push_back(&node);
+    } catch (...) {
+        b.failed = true;
+    }
+}
+
+static void __cdecl OnEnd(void* user, const char*)
+{
+    XmlBuilder& b = *static_cast<XmlBuilder*>(user);
+    if (!b.failed && b.stack.size() > 1) b.stack.pop_back();
+}
+
+static void __cdecl OnText(void* user, const char* text, int length)
+{
+    XmlBuilder& b = *static_cast<XmlBuilder*>(user);
+    if (b.failed) return;
+    try {
+        b.stack.back()->text.append(text, (size_t)length);
+    } catch (...) {
+        b.failed = true;
+    }
+}
+
+// List items are joined with ", ", as ExifTool printed them.
+static void AddTag(XmpTags& tags, const std::string& ns, const std::string& name,
+                   const std::string& raw)
+{
+    std::wstring value = Wide(raw);
+    value.erase(std::remove(value.begin(), value.end(), L'\r'), value.end());
+    value = Trim(value);
+    if (value.empty()) return;
+    IsoDate(value);
+    for (XmpTag& t : tags)
+        if (t.ns == ns && t.name == name) {
+            t.value += L", " + value;
+            return;
+        }
+    tags.push_back({ ns, name, value });
+}
+
+// ExifTool's flattened names for the structures that hold wanted tags.
+static bool StructName(const std::string& ns, const std::string& name,
+                       const std::string& field, std::string& out)
+{
+    if (ns == kNsCore && name == "CreatorContactInfo") {
+        static const char* const map[][2] = {
+            { "CiAdrExtadr", "CreatorAddress" }, { "CiAdrCity", "CreatorCity" },
+            { "CiAdrRegion", "CreatorRegion" }, { "CiAdrPcode", "CreatorPostalCode" },
+            { "CiAdrCtry", "CreatorCountry" }, { "CiEmailWork", "CreatorWorkEmail" },
+            { "CiTelWork", "CreatorWorkTelephone" }, { "CiUrlWork", "CreatorWorkURL" } };
+        for (const auto& m : map)
+            if (field == m[0]) {
+                out = m[1];
+                return true;
+            }
+    }
+    if (ns == kNsExt && name == "Creator" && field == "Identifier") {
+        out = "CreatorIdentifier";
+        return true;
+    }
+    return false;
+}
+
+static bool IsRdf(const XmlNode& n, const char* name)
+{
+    return n.ns == kNsRdf && n.name == name;
+}
+
+static void Flatten(const XmlNode& n, const std::string& ns, const std::string& name,
+                    XmpTags& tags)
+{
+    for (const XmlAttr& a : n.attrs)
+        if (a.ns == kNsRdf && a.name == "resource") {
+            AddTag(tags, ns, name, a.value);
+            return;
+        }
+    const XmlNode* body = &n;
+    for (const XmlNode& kid : n.kids) {
+        if (IsRdf(kid, "Alt")) { // x-default, else the first entry
+            const XmlNode* pick = nullptr;
+            for (const XmlNode& li : kid.kids) {
+                if (!pick) pick = &li;
+                for (const XmlAttr& a : li.attrs)
+                    if (a.ns == kNsXml && a.name == "lang" && a.value == "x-default")
+                        pick = &li;
+            }
+            if (pick) Flatten(*pick, ns, name, tags);
+            return;
+        }
+        if (IsRdf(kid, "Bag") || IsRdf(kid, "Seq")) {
+            for (const XmlNode& li : kid.kids) Flatten(li, ns, name, tags);
+            return;
+        }
+        if (IsRdf(kid, "Description")) body = &kid;
+    }
+    for (const XmlNode& kid : body->kids)
+        if (IsRdf(kid, "value")) {
+            Flatten(kid, ns, name, tags);
+            return;
+        }
+    for (const XmlAttr& a : body->attrs)
+        if (a.ns == kNsRdf && a.name == "value") {
+            AddTag(tags, ns, name, a.value);
+            return;
+        }
+
+    bool structure = false;
+    std::string flat;
+    for (const XmlAttr& a : body->attrs) {
+        if (a.ns.empty() || a.ns == kNsRdf || a.ns == kNsXml) continue;
+        structure = true;
+        if (StructName(ns, name, a.name, flat)) AddTag(tags, ns, flat, a.value);
+    }
+    for (const XmlNode& kid : body->kids) {
+        structure = true;
+        if (StructName(ns, name, kid.name, flat)) Flatten(kid, ns, flat, tags);
+    }
+    if (!structure) AddTag(tags, ns, name, n.text);
+}
+
+static void Collect(const XmlNode& n, XmpTags& tags)
+{
+    if (!IsRdf(n, "RDF")) {
+        for (const XmlNode& kid : n.kids) Collect(kid, tags);
+        return;
+    }
+    for (const XmlNode& d : n.kids) {
+        for (const XmlAttr& a : d.attrs)
+            if (!a.ns.empty() && a.ns != kNsRdf && a.ns != kNsXml)
+                AddTag(tags, a.ns, a.name, a.value);
+        for (const XmlNode& p : d.kids) Flatten(p, p.ns, p.name, tags);
+    }
+}
+
+static FieldsPtr SelectFields(const XmpTags& tags)
+{
+    static const struct { const char* ns; const char* name; } wanted[] = {
+        { kNsXmp, "Advisory" }, { kNsDc, "Creator" }, { kNsExt, "CreatorIdentifier" },
+        { kNsCore, "CreatorAddress" }, { kNsCore, "CreatorCity" },
+        { kNsCore, "CreatorRegion" }, { kNsCore, "CreatorPostalCode" },
+        { kNsCore, "CreatorCountry" }, { kNsCore, "CreatorWorkEmail" },
+        { kNsCore, "CreatorWorkTelephone" }, { kNsCore, "CreatorWorkURL" },
+        { kNsDc, "Date" }, { kNsDc, "Description" }, { kNsDc, "Identifier" },
+        { kNsDc, "Language" }, { kNsDc, "Source" }, { kNsDc, "Subject" },
+        { kNsDc, "Title" }, { kNsDc, "Type" } };
+
+    std::vector<bool> used(tags.size());
+    auto fields = std::make_shared<Fields>();
+    for (const auto& want : wanted) {
+        size_t found = tags.size();
+        for (size_t i = 0; i < tags.size(); ++i) // exact namespace wins
+            if (tags[i].ns == want.ns && lstrcmpiA(tags[i].name.c_str(), want.name) == 0)
+                found = i;
+        for (size_t i = 0; found == tags.size() && i < tags.size(); ++i)
+            if (lstrcmpiA(tags[i].name.c_str(), want.name) == 0)
+                found = i;
+        if (found < tags.size() && !used[found]) {
+            used[found] = true;
+            fields->push_back({ Wide(tags[found].name), tags[found].value });
         }
     }
     return fields;
 }
 
-// ================================================================ ExifTool process
-
-static std::wstring FindExifTool()
+// Returns nullptr if the packet cannot be parsed.
+static FieldsPtr ParsePacket(const char* text, size_t size)
 {
-    std::vector<wchar_t> buffer(32768);
-    GetModuleFileNameW(g_module, buffer.data(), (DWORD)buffer.size());
-    std::wstring local = buffer.data();
-    local.erase(local.find_last_of(L"\\/") + 1);
-    local += L"exiftool.exe";
-    if (PathFileExistsW(local.c_str())) return local;
-
-    std::vector<wchar_t> env(32768);
-    const DWORD n = GetEnvironmentVariableW(L"PATH", env.data(), (DWORD)env.size());
-    if (!n || n >= env.size()) return L"";
-    const DWORD got = SearchPathW(env.data(), L"exiftool.exe", nullptr,
-                                  (DWORD)buffer.size(), buffer.data(), nullptr);
-    return got && got < buffer.size() ? std::wstring(buffer.data()) : L"";
+    const Codecs& c = Codec();
+    static const char doctype[] = "<!DOCTYPE";
+    if (!c.xml || !size || size > (16u << 20) ||
+        std::search(text, text + size, doctype, doctype + 9) != text + size)
+        return nullptr;
+    XmlBuilder builder;
+    builder.stack.push_back(&builder.root);
+    std::unique_ptr<XML_ParserStruct, void (__cdecl*)(XML_Parser)>
+        parser(c.create(nullptr, '|'), c.destroy);
+    if (!parser) return nullptr;
+    c.setUser(parser.get(), &builder);
+    c.setElements(parser.get(), OnStart, OnEnd);
+    c.setText(parser.get(), OnText);
+    if (!c.parse(parser.get(), text, (int)size, 1) || builder.failed) return nullptr;
+    XmpTags tags;
+    Collect(builder.root, tags);
+    return SelectFields(tags);
 }
 
-// Used by the worker thread only. The job object also covers the perl.exe that
-// exiftool.exe starts, and kills both if Opus exits.
-class ExifTool {
-    HANDLE process = nullptr, job = nullptr, in = nullptr, out = nullptr;
-    unsigned sequence = 0;
-
-    static void Close(HANDLE& h)
-    {
-        if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h);
-        h = nullptr;
-    }
-
-public:
-    void Stop()
-    {
-        if (job) TerminateJobObject(job, 0);
-        if (process) {
-            TerminateProcess(process, 0); // in case the job assignment failed
-            WaitForSingleObject(process, 2000);
-        }
-        Close(process);
-        Close(job);
-        Close(in);
-        Close(out);
-    }
-
-    bool Start()
-    {
-        if (process && WaitForSingleObject(process, 0) == WAIT_TIMEOUT) return true;
-        Stop();
-        const std::wstring exe = FindExifTool();
-        if (exe.empty()) return false;
-
-        SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
-        HANDLE childIn = nullptr, childOut = nullptr;
-        if (!CreatePipe(&childIn, &in, &sa, 65536)) return false;
-        if (!CreatePipe(&out, &childOut, &sa, 65536)) {
-            Close(childIn);
-            Stop();
-            return false;
-        }
-        SetHandleInformation(in, HANDLE_FLAG_INHERIT, 0);
-        SetHandleInformation(out, HANDLE_FLAG_INHERIT, 0);
-        HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE,
-                                 FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                                 OPEN_EXISTING, 0, nullptr);
-
-        // Only these three handles are inherited, none of the other handles in Opus.
-        HANDLE inherit[] = { childIn, childOut, nul };
-        SIZE_T bytes = 0;
-        InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
-        std::vector<BYTE> storage(bytes);
-        STARTUPINFOEXW si = {};
-        si.StartupInfo.cb = sizeof(si);
-        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-        si.StartupInfo.hStdInput = childIn;
-        si.StartupInfo.hStdOutput = childOut;
-        si.StartupInfo.hStdError = nul;
-        si.lpAttributeList =
-            reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
-
-        PROCESS_INFORMATION pi = {};
-        BOOL ok = FALSE;
-        if (nul != INVALID_HANDLE_VALUE &&
-            InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &bytes)) {
-            if (UpdateProcThreadAttribute(si.lpAttributeList, 0,
-                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, sizeof(inherit),
-                    nullptr, nullptr)) {
-                std::wstring command = L"\"" + exe + L"\" -stay_open True -@ -";
-                ok = CreateProcessW(exe.c_str(), &command[0], nullptr, nullptr, TRUE,
-                                    CREATE_NO_WINDOW | CREATE_SUSPENDED |
-                                    EXTENDED_STARTUPINFO_PRESENT,
-                                    nullptr, nullptr, &si.StartupInfo, &pi);
+static FieldsPtr ScanForXmp(const std::vector<BYTE>& data, bool gif)
+{
+    const char* const begin = reinterpret_cast<const char*>(data.data());
+    const char* const end = begin + data.size();
+    auto find = [end](const char* from, const char* what) {
+        return std::search(from, end, what, what + strlen(what));
+    };
+    const char* from = gif ? find(begin, "XMP DataXMP") : begin;
+    static const struct { const char* open; const char* close; bool pi; } kinds[] = {
+        { "<?xpacket begin=", "<?xpacket end=", true },
+        { "<x:xmpmeta", "</x:xmpmeta>", false } };
+    for (const auto& k : kinds) {
+        for (const char* a = find(from, k.open); a != end; a = find(a + 1, k.open)) {
+            const char* b = find(a, k.close);
+            if (b == end) break;
+            if (k.pi) {
+                b = find(b + strlen(k.close), "?>");
+                if (b == end) break;
+                b += 2;
+            } else {
+                b += strlen(k.close);
             }
-            DeleteProcThreadAttributeList(si.lpAttributeList);
+            FieldsPtr fields = ParsePacket(a, (size_t)(b - a));
+            if (fields && !fields->empty()) return fields;
         }
-        Close(childIn);
-        Close(childOut);
-        Close(nul);
-        if (!ok) {
-            Stop();
-            return false;
-        }
-
-        job = CreateJobObjectW(nullptr, nullptr);
-        if (job) {
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(job, JobObjectExtendedLimitInformation,
-                                    &limits, sizeof(limits));
-            AssignProcessToJobObject(job, pi.hProcess);
-        }
-        ResumeThread(pi.hThread);
-        CloseHandle(pi.hThread);
-        process = pi.hProcess;
-        return true;
     }
+    return nullptr;
+}
 
-    bool Query(const std::wstring& path, const std::atomic<bool>& abort,
-               std::string& result)
-    {
-        const std::string number = std::to_string(++sequence);
-        const std::string args =
-            "-G1\n-s\n-XMP:all\n-api\nFilter=s/\\r?\\n/<br>/g\n"
-            "-charset\nfilename=UTF8\n" + Utf8(path) + "\n-execute" + number + "\n";
-        const std::string marker = "{ready" + number + "}";
-
-        DWORD done = 0;
-        if (!WriteFile(in, args.data(), (DWORD)args.size(), &done, nullptr) ||
-            done != args.size())
-            return false;
-
-        result.clear();
-        char buffer[16384];
-        const ULONGLONG deadline = GetTickCount64() + kQueryMs;
-        while (!abort && GetTickCount64() < deadline && result.size() < (4u << 20)) {
-            DWORD available = 0;
-            if (!PeekNamedPipe(out, nullptr, 0, nullptr, &available, nullptr))
-                return false;
-            if (!available) {
-                if (WaitForSingleObject(process, 2) == WAIT_OBJECT_0) return false;
-                continue;
-            }
-            DWORD got = 0;
-            if (!ReadFile(out, buffer,
-                          std::min<DWORD>(available, sizeof(buffer)), &got, nullptr) || !got)
-                return false;
-            const size_t from = result.size() > 32 ? result.size() - 32 : 0;
-            result.append(buffer, got);
-            const size_t end = result.find(marker, from);
-            if (end != std::string::npos) {
-                result.resize(end);
-                return true;
-            }
+static FieldsPtr ExtractFields(const std::vector<BYTE>& data, bool gif)
+{
+    if (!gif) {
+        char* found = nullptr;
+        {
+            const ExivLock lock;
+            found = Codec().exivXmp(data.data(), data.size());
         }
-        return false;
+        if (found) {
+            std::unique_ptr<char, void (__cdecl*)(char*)> packet(found, Codec().exivFree);
+            if (FieldsPtr fields = ParsePacket(found, strlen(found))) return fields;
+        }
     }
-};
+    FieldsPtr fields = ScanForXmp(data, gif);
+    return fields ? fields : std::make_shared<Fields>();
+}
 
 // ================================================================ XMP worker and cache
 
-enum XmpResult { kXmpOk, kXmpFailed, kXmpNoTool };
+enum XmpResult { kXmpOk, kXmpFailed, kXmpNoCodec };
+typedef std::shared_ptr<const std::vector<BYTE>> DataPtr;
 
-// One worker and one ExifTool for all viewer windows. Never destroyed: the DLL is
-// pinned, and the job object ends the child processes with Opus.
+// One worker for all viewer windows. Never destroyed: the DLL is pinned.
 class XmpService {
     struct Job {
         HWND window;
-        std::wstring path, key;
+        DataPtr data;
+        std::wstring key;
         uint32_t token;
+        bool gif;
     };
 
     CRITICAL_SECTION cs;
-    CONDITION_VARIABLE wake, finished;
+    CONDITION_VARIABLE wake;
     std::deque<Job> queue;
     std::map<std::wstring, FieldsPtr> cache;
-    HWND busyWindow = nullptr;
-    std::wstring busyPath;
-    std::atomic<bool> abort{ false };
     HANDLE thread = nullptr;
-    ExifTool tool;
 
     static DWORD WINAPI Run(void* self)
     {
@@ -404,29 +593,20 @@ class XmpService {
                     SleepConditionVariableCS(&wake, &cs, INFINITE);
                 job = std::move(queue.front());
                 queue.pop_front();
-                busyWindow = job.window;
-                busyPath = job.path;
-                abort = false;
                 cached = cache.count(job.key) != 0;
             }
             XmpResult result = cached ? kXmpOk : kXmpFailed;
             FieldsPtr fields;
             try {
-                std::string raw;
-                for (int attempt = 0; !cached && attempt < 2 && !abort; ++attempt) {
-                    if (!tool.Start()) {
-                        result = kXmpNoTool;
-                        break;
-                    }
-                    if (tool.Query(job.path, abort, raw)) {
-                        fields = ParseXmp(raw);
+                if (!cached) {
+                    if (!Codec().xml || !Codec().exif) {
+                        result = kXmpNoCodec;
+                    } else {
+                        fields = ExtractFields(*job.data, job.gif);
                         result = kXmpOk;
-                        break;
                     }
-                    tool.Stop();
                 }
             } catch (...) {
-                tool.Stop();
                 result = kXmpFailed;
             }
             Lock lock(cs);
@@ -434,18 +614,14 @@ class XmpService {
                 if (cache.size() >= kCacheEntries) cache.clear();
                 cache[job.key] = fields;
             }
-            busyWindow = nullptr;
-            busyPath.clear();
-            WakeAllConditionVariable(&finished);
             PostMessageW(job.window, kXmpReady, job.token, result);
         }
     }
 
-    void Drop(HWND window, const std::wstring& path)
+    void Drop(HWND window)
     {
         queue.erase(std::remove_if(queue.begin(), queue.end(), [&](const Job& j) {
-            return j.window == window ||
-                   (!path.empty() && SameName(j.path.c_str(), path.c_str()));
+            return j.window == window;
         }), queue.end());
     }
 
@@ -454,7 +630,6 @@ public:
     {
         InitializeCriticalSection(&cs);
         InitializeConditionVariable(&wake);
-        InitializeConditionVariable(&finished);
     }
 
     FieldsPtr Find(const std::wstring& key)
@@ -465,14 +640,14 @@ public:
     }
 
     // Replaces anything this window still had waiting, so jobs never pile up.
-    bool Request(HWND window, const std::wstring& path, const std::wstring& key,
-                 uint32_t token)
+    bool Request(HWND window, DataPtr data, const std::wstring& key, uint32_t token,
+                 bool gif)
     {
         Lock lock(cs);
         if (!thread) thread = CreateThread(nullptr, 0, Run, this, 0, nullptr);
         if (!thread) return false;
-        Drop(window, L"");
-        queue.push_back({ window, path, key, token });
+        Drop(window);
+        queue.push_back({ window, std::move(data), key, token, gif });
         WakeConditionVariable(&wake);
         return true;
     }
@@ -480,22 +655,7 @@ public:
     void Cancel(HWND window)
     {
         Lock lock(cs);
-        Drop(window, L"");
-    }
-
-    // Returns once ExifTool no longer has the file open.
-    void Release(HWND window, const std::wstring& path)
-    {
-        Lock lock(cs);
-        Drop(window, path);
-        const ULONGLONG until = GetTickCount64() + kReleaseMs;
-        while (busyWindow && (busyWindow == window ||
-                              SameName(busyPath.c_str(), path.c_str()))) {
-            const ULONGLONG now = GetTickCount64();
-            if (now >= until) abort = true;
-            SleepConditionVariableCS(&finished, &cs,
-                                     now >= until ? 50 : (DWORD)(until - now));
-        }
+        Drop(window);
     }
 };
 
@@ -505,12 +665,24 @@ static XmpService& Xmp()
     return *service;
 }
 
-// ================================================================ Images (WIC)
+// ================================================================ Images (GDI+ and Media Foundation)
 
 struct Image {
     int width = 0, height = 0;
     std::vector<BYTE> pixels; // top-down BGRA, opaque
 };
+
+// Declared here because not every MinGW header set has them.
+static const GUID kMfOriginName =
+    { 0xfc358288, 0x3cb6, 0x460c, { 0xa4, 0x24, 0xb6, 0x68, 0x12, 0x60, 0x37, 0x5a } };
+static const GUID kMfVideoProcessing =
+    { 0xfb394f3d, 0xccf1, 0x42ee, { 0xbb, 0xb3, 0xf9, 0xb8, 0x45, 0xd5, 0x68, 0x1d } };
+static const GUID kMfRotation =
+    { 0xc380465d, 0x2271, 0x428c, { 0x9b, 0x83, 0xec, 0xea, 0x3b, 0x4a, 0x85, 0xc1 } };
+static const GUID kMfAperture =
+    { 0xd7388766, 0x18fe, 0x48c6, { 0xa1, 0x77, 0xee, 0x89, 0x48, 0x67, 0xc8, 0xc4 } };
+static const GUID kMfStride =
+    { 0x644b4e48, 0x1e02, 0x4516, { 0xb0, 0xeb, 0xc0, 0x1c, 0xa9, 0xd4, 0x9a, 0xc6 } };
 
 // The whole file is read and closed at once, so no handle outlives this call.
 static bool ReadWholeFile(const wchar_t* path, std::vector<BYTE>& data)
@@ -540,100 +712,215 @@ static bool ReadWholeFile(const wchar_t* path, std::vector<BYTE>& data)
     return ok;
 }
 
-static WICBitmapTransformOptions Orientation(IWICBitmapFrameDecode* frame)
+static int ExifOrientation(const std::vector<BYTE>& data)
 {
-    int value = 1;
-    IWICMetadataQueryReader* raw = nullptr;
-    if (SUCCEEDED(frame->GetMetadataQueryReader(&raw))) {
-        ComPtr<IWICMetadataQueryReader> reader(raw);
-        PROPVARIANT pv;
-        PropVariantInit(&pv);
-        if (SUCCEEDED(reader->GetMetadataByName(L"System.Photo.Orientation", &pv)) &&
-            pv.vt == VT_UI2)
-            value = pv.uiVal;
-        PropVariantClear(&pv);
-    }
-    int t = WICBitmapTransformRotate0;
-    switch (value) {
-    case 2: t = WICBitmapTransformFlipHorizontal; break;
-    case 3: t = WICBitmapTransformRotate180; break;
-    case 4: t = WICBitmapTransformFlipVertical; break;
-    case 5: t = WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal; break;
-    case 6: t = WICBitmapTransformRotate90; break;
-    case 7: t = WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal; break;
-    case 8: t = WICBitmapTransformRotate270; break;
-    }
-    return static_cast<WICBitmapTransformOptions>(t);
+    if (!Codec().exif) return 1;
+    const ExivLock lock;
+    return Codec().exivOrientation(data.data(), data.size());
 }
 
-static bool Decode(IWICImagingFactory* wic, const wchar_t* path, Image& img)
+// Applies an EXIF orientation (2 to 8).
+static void Orient(Image& img, int o)
 {
-    std::vector<BYTE> data;
-    if (!ReadWholeFile(path, data)) return false;
-
-    // Declared after 'data', so every WIC object is released before the bytes.
-    IWICStream* rawStream = nullptr;
-    if (FAILED(wic->CreateStream(&rawStream))) return false;
-    ComPtr<IWICStream> stream(rawStream);
-    if (FAILED(stream->InitializeFromMemory(data.data(), (DWORD)data.size())))
-        return false;
-
-    IWICBitmapDecoder* rawDecoder = nullptr;
-    if (FAILED(wic->CreateDecoderFromStream(stream.get(), nullptr,
-                                            WICDecodeMetadataCacheOnDemand,
-                                            &rawDecoder)))
-        return false;
-    ComPtr<IWICBitmapDecoder> decoder(rawDecoder);
-
-    IWICBitmapFrameDecode* rawFrame = nullptr;
-    if (FAILED(decoder->GetFrame(0, &rawFrame))) return false;
-    ComPtr<IWICBitmapFrameDecode> frame(rawFrame);
-
-    UINT w = 0, h = 0;
-    if (FAILED(frame->GetSize(&w, &h)) || !w || !h || (long long)w > kMaxPixels / h)
-        return false;
-
-    IWICFormatConverter* rawConverter = nullptr;
-    if (FAILED(wic->CreateFormatConverter(&rawConverter))) return false;
-    ComPtr<IWICFormatConverter> converter(rawConverter);
-    if (FAILED(converter->Initialize(frame.get(), GUID_WICPixelFormat32bppPBGRA,
-                                     WICBitmapDitherTypeNone, nullptr, 0.0,
-                                     WICBitmapPaletteTypeCustom)))
-        return false;
-
-    IWICBitmapSource* source = converter.get();
-    ComPtr<IWICBitmap> cache;
-    ComPtr<IWICBitmapFlipRotator> rotator;
-    const WICBitmapTransformOptions turn = Orientation(frame.get());
-    if (turn != WICBitmapTransformRotate0) {
-        // Decode once first: a rotator over a JPEG decoder is very slow.
-        IWICBitmap* rawCache = nullptr;
-        if (FAILED(wic->CreateBitmapFromSource(source, WICBitmapCacheOnLoad, &rawCache)))
-            return false;
-        cache.reset(rawCache);
-        IWICBitmapFlipRotator* rawRotator = nullptr;
-        if (FAILED(wic->CreateBitmapFlipRotator(&rawRotator))) return false;
-        rotator.reset(rawRotator);
-        if (FAILED(rotator->Initialize(cache.get(), turn))) return false;
-        source = rotator.get();
-        if (FAILED(source->GetSize(&w, &h))) return false;
+    if (o < 2 || o > 8) return;
+    const int w = img.width, h = img.height;
+    const int nw = o >= 5 ? h : w, nh = o >= 5 ? w : h;
+    std::vector<BYTE> out(img.pixels.size());
+    for (int y = 0; y < nh; ++y) {
+        for (int x = 0; x < nw; ++x) {
+            int sx = x, sy = y;
+            switch (o) {
+            case 2: sx = w - 1 - x; break;
+            case 3: sx = w - 1 - x; sy = h - 1 - y; break;
+            case 4: sy = h - 1 - y; break;
+            case 5: sx = y; sy = x; break;
+            case 6: sx = y; sy = h - 1 - x; break;
+            case 7: sx = w - 1 - y; sy = h - 1 - x; break;
+            case 8: sx = w - 1 - y; sy = x; break;
+            }
+            memcpy(&out[((size_t)y * nw + x) * 4],
+                   &img.pixels[((size_t)sy * w + sx) * 4], 4);
+        }
     }
+    img.pixels.swap(out);
+    img.width = nw;
+    img.height = nh;
+}
 
+static bool DecodeStill(const std::vector<BYTE>& data, Image& img)
+{
+    static const bool started = [] {
+        ULONG_PTR token = 0;
+        Gdiplus::GdiplusStartupInput input;
+        return Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok;
+    }();
+    if (!started) return false;
+    ComPtr<IStream> stream(SHCreateMemStream(data.data(), (UINT)data.size()));
+    if (!stream) return false;
+
+    Gdiplus::Bitmap bitmap(stream.get(), FALSE);
+    if (bitmap.GetLastStatus() != Gdiplus::Ok) return false;
+    const UINT w = bitmap.GetWidth(), h = bitmap.GetHeight();
+    if (!w || !h || (long long)w > kMaxPixels / h) return false;
     img.pixels.resize((size_t)w * h * 4);
-    if (FAILED(source->CopyPixels(nullptr, w * 4, (UINT)img.pixels.size(),
-                                  img.pixels.data())))
+
+    const Gdiplus::Rect all(0, 0, (INT)w, (INT)h);
+    Gdiplus::BitmapData bits{};
+    bits.Width = w;
+    bits.Height = h;
+    bits.Stride = (INT)(w * 4);
+    bits.PixelFormat = PixelFormat32bppARGB;
+    bits.Scan0 = img.pixels.data();
+    if (bitmap.LockBits(&all, Gdiplus::ImageLockModeRead |
+                        Gdiplus::ImageLockModeUserInputBuf,
+                        PixelFormat32bppARGB, &bits) != Gdiplus::Ok)
         return false;
+    bitmap.UnlockBits(&bits);
     img.width = (int)w;
     img.height = (int)h;
 
-    // Premultiplied transparency over white.
+    // Transparency over white.
     for (size_t i = 0; i < img.pixels.size(); i += 4) {
         BYTE* p = &img.pixels[i];
-        const unsigned keep = 255 - p[3];
-        if (!keep) continue;
-        for (int k = 0; k < 3; ++k) p[k] = (BYTE)std::min(255u, p[k] + keep);
+        const unsigned a = p[3];
+        if (a == 255) continue;
+        for (int k = 0; k < 3; ++k)
+            p[k] = (BYTE)((p[k] * a + 255 * (255 - a) + 127) / 255);
         p[3] = 255;
     }
+    return true;
+}
+
+static bool ReadFirstFrame(const wchar_t* path, const std::vector<BYTE>& data,
+                           Image& img, int& orientation)
+{
+    typedef HRESULT (WINAPI* WrapFn)(IStream*, IMFByteStream**);
+    static const HMODULE platform =
+        LoadLibraryExW(L"mfplat.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    static const WrapFn wrap = platform ? reinterpret_cast<WrapFn>(reinterpret_cast<void*>(
+        GetProcAddress(platform, "MFCreateMFByteStreamOnStream"))) : nullptr;
+    ComPtr<IStream> stream(SHCreateMemStream(data.data(), (UINT)data.size()));
+    if (!stream || !wrap) return false;
+    IMFByteStream* rawBytes = nullptr;
+    if (FAILED(wrap(stream.get(), &rawBytes))) return false;
+    ComPtr<IMFByteStream> bytes(rawBytes);
+    IMFAttributes* rawName = nullptr;
+    if (SUCCEEDED(bytes->QueryInterface(IID_PPV_ARGS(&rawName)))) {
+        ComPtr<IMFAttributes> name(rawName);
+        name->SetString(kMfOriginName, path); // picks the container
+    }
+
+    IMFAttributes* rawOptions = nullptr;
+    if (FAILED(MFCreateAttributes(&rawOptions, 1))) return false;
+    ComPtr<IMFAttributes> options(rawOptions);
+    options->SetUINT32(kMfVideoProcessing, TRUE);
+    IMFSourceReader* rawReader = nullptr;
+    if (FAILED(MFCreateSourceReaderFromByteStream(bytes.get(), options.get(), &rawReader)))
+        return false;
+    ComPtr<IMFSourceReader> reader(rawReader);
+    const DWORD video = (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM;
+
+    IMFMediaType* rawNative = nullptr;
+    if (FAILED(reader->GetNativeMediaType(video, 0, &rawNative))) return false;
+    ComPtr<IMFMediaType> native(rawNative);
+    UINT32 turn = 0;
+    if (FAILED(native->GetUINT32(kMfRotation, &turn))) turn = 0;
+    orientation = turn == 90 ? 6 : turn == 180 ? 3 : turn == 270 ? 8 : 1;
+
+    IMFMediaType* rawWanted = nullptr;
+    if (FAILED(MFCreateMediaType(&rawWanted))) return false;
+    ComPtr<IMFMediaType> wanted(rawWanted);
+    wanted->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    wanted->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+    if (FAILED(reader->SetCurrentMediaType(video, nullptr, wanted.get()))) return false;
+
+    ComPtr<IMFSample> sample;
+    for (int i = 0; !sample && i < 100; ++i) {
+        DWORD flags = 0;
+        IMFSample* raw = nullptr;
+        if (FAILED(reader->ReadSample(video, 0, nullptr, &flags, nullptr, &raw)))
+            return false;
+        sample.reset(raw);
+        if (!sample && (flags & (MF_SOURCE_READERF_ERROR |
+                                 MF_SOURCE_READERF_ENDOFSTREAM)))
+            return false;
+    }
+    if (!sample) return false;
+
+    IMFMediaType* rawType = nullptr;
+    if (FAILED(reader->GetCurrentMediaType(video, &rawType))) return false;
+    ComPtr<IMFMediaType> type(rawType);
+    UINT64 packed = 0;
+    if (FAILED(type->GetUINT64(MF_MT_FRAME_SIZE, &packed))) return false;
+    const UINT32 w = (UINT32)(packed >> 32), h = (UINT32)packed;
+    if (!w || !h || (long long)w > kMaxPixels / h) return false;
+    UINT32 left = 0, top = 0, cw = w, ch = h;
+    MFVideoArea area = {};
+    if (SUCCEEDED(type->GetBlob(kMfAperture, reinterpret_cast<UINT8*>(&area),
+                                sizeof(area), nullptr)) &&
+        area.OffsetX.value >= 0 && area.OffsetY.value >= 0 &&
+        area.Area.cx > 0 && area.Area.cy > 0 &&
+        (UINT32)(area.OffsetX.value + area.Area.cx) <= w &&
+        (UINT32)(area.OffsetY.value + area.Area.cy) <= h) {
+        left = area.OffsetX.value;
+        top = area.OffsetY.value;
+        cw = area.Area.cx;
+        ch = area.Area.cy;
+    }
+    img.pixels.resize((size_t)cw * ch * 4);
+
+    IMFMediaBuffer* rawBuffer = nullptr;
+    if (FAILED(sample->ConvertToContiguousBuffer(&rawBuffer))) return false;
+    ComPtr<IMFMediaBuffer> buffer(rawBuffer);
+    BYTE* scan = nullptr;
+    LONG pitch = 0;
+    ComPtr<IMF2DBuffer> flat;
+    IMF2DBuffer* rawFlat = nullptr;
+    if (SUCCEEDED(buffer->QueryInterface(IID_PPV_ARGS(&rawFlat)))) flat.reset(rawFlat);
+    if (flat) {
+        if (FAILED(flat->Lock2D(&scan, &pitch))) return false;
+    } else {
+        DWORD length = 0;
+        UINT32 stride = 0;
+        if (FAILED(type->GetUINT32(kMfStride, &stride))) stride = w * 4;
+        if (FAILED(buffer->Lock(&scan, nullptr, &length))) return false;
+        pitch = (LONG)stride;
+        const size_t step = (size_t)(pitch < 0 ? -pitch : pitch);
+        if (step < (size_t)w * 4 || step * h > length) {
+            buffer->Unlock();
+            return false;
+        }
+        if (pitch < 0) scan += step * (h - 1);
+    }
+    for (UINT32 y = 0; y < ch; ++y) {
+        BYTE* to = &img.pixels[(size_t)y * cw * 4];
+        memcpy(to, scan + (ptrdiff_t)(y + top) * pitch + (size_t)left * 4, (size_t)cw * 4);
+        for (UINT32 x = 0; x < cw; ++x) to[x * 4 + 3] = 255;
+    }
+    if (flat) flat->Unlock2D();
+    else buffer->Unlock();
+    img.width = (int)cw;
+    img.height = (int)ch;
+    return true;
+}
+
+static bool Decode(const wchar_t* path, const std::vector<BYTE>& data, Image& img)
+{
+    int orientation = 1;
+    if (IsVideo(path)) {
+        if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) return false;
+        bool ok = false;
+        try {
+            ok = ReadFirstFrame(path, data, img, orientation);
+        } catch (...) {
+        }
+        MFShutdown();
+        if (!ok) return false;
+    } else {
+        if (!DecodeStill(data, img)) return false;
+        orientation = ExifOrientation(data);
+    }
+    Orient(img, orientation);
     return true;
 }
 
@@ -963,7 +1250,6 @@ struct D2dSurface {
 
 struct Viewer {
     bool com = false;
-    ComPtr<IWICImagingFactory> wic;
     D2dPtr factory;
     D2dSurface main;
     bool rendering = false;
@@ -1473,11 +1759,12 @@ static void Clear(HWND hwnd, Viewer* v)
 
 static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
 {
-    if (!v->factory || !v->wic) return FALSE;
+    if (!v->factory) return FALSE;
     Clear(hwnd, v);
     if (!path) return FALSE;
     try {
-        if (!Decode(v->wic.get(), path, v->shown)) {
+        auto data = std::make_shared<std::vector<BYTE>>(); // read once, shared
+        if (!ReadWholeFile(path, *data) || !Decode(path, *data, v->shown)) {
             Clear(hwnd, v);
             return FALSE;
         }
@@ -1489,7 +1776,8 @@ static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
             v->fields = cached;
         } else {
             v->xmpToken = NextToken();
-            if (!Xmp().Request(hwnd, v->path, v->key, v->xmpToken)) v->fields.reset();
+            const bool gif = SameName(PathFindExtensionW(path), L".gif");
+            if (!Xmp().Request(hwnd, data, v->key, v->xmpToken, gif)) v->fields.reset();
         }
         FillScreen(hwnd, v);
         Relayout(hwnd, v);
@@ -1620,11 +1908,6 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg) {
     case WM_CREATE: {
         v->com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
-        IWICImagingFactory* wic = nullptr;
-        if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
-                                       CLSCTX_INPROC_SERVER, IID_IWICImagingFactory,
-                                       reinterpret_cast<void**>(&wic))))
-            v->wic.reset(wic);
         v->stepDone = GetTickCount();
         v->factory = CreateD2dFactory();
         v->keys = SetWindowsHookExW(WH_GETMESSAGE, KeyHook, nullptr, GetCurrentThreadId());
@@ -1644,8 +1927,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return TRUE;
 
     case DVPLUGINMSG_CLEARFORDELETE:
-        Xmp().Release(hwnd, v->path); // ExifTool must let go of the file
-        Clear(hwnd, v);
+        Clear(hwnd, v); // the file was closed as soon as it was read
         v->fields.reset();
         return TRUE;
 
@@ -1714,9 +1996,9 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (!v->xmpToken || (uint32_t)wp != v->xmpToken) return 0; // stale
         v->xmpToken = 0;
         try {
-            if (lp == kXmpNoTool)
+            if (lp == kXmpNoCodec)
                 v->fields = std::make_shared<Fields>(Fields{
-                    { L"XMP", L"exiftool.exe not found next to xmp.dll or on PATH" } });
+                    { L"XMP", L"could not load codec\\exiv2.dll and codec\\libexpat.dll" } });
             else
                 v->fields = lp == kXmpOk ? Xmp().Find(v->key) : nullptr;
             UpdateOverlay(hwnd, v);
@@ -1798,7 +2080,6 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         Clear(hwnd, v);
         v->main.Reset();
         v->factory.reset();
-        v->wic.reset();
         if (v->com) CoUninitialize();
         v->com = false;
         return 0;
@@ -1821,8 +2102,8 @@ PLUGIN_EXPORT BOOL DVP_IdentifyW(LPVIEWERPLUGININFOW info)
     info->dwVersionHigh = MAKELONG(0, 1);
     info->dwVersionLow = 0;
     static wchar_t extensions[] =
-        L".jpg;.jpeg;.jpe;.jfif;.png;.bmp;.dib;.gif;.tif;.tiff;.webp;"
-        L".heic;.heif;.avif;.jxl;.jxr;.wdp;.hdp";
+        L".jpg;.jpeg;.jpe;.jfif;.png;.bmp;.dib;.gif;.tif;.tiff;"
+        L".mp4;.mov;.mkv;.avi;.wmv";
     info->lpszHandleExts = extensions;
     if (info->lpszName && info->cchNameMax)
         lstrcpynW(info->lpszName, L"XMP Viewer", info->cchNameMax);
@@ -1875,3 +2156,4 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
     }
     return TRUE;
 }
+#endif // BUILD_CODEC
