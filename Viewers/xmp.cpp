@@ -44,30 +44,8 @@ struct GlobalMutex {
     GlobalMutex() { InitializeCriticalSection(&cs); }
 };
 
-static bool HasExt(const wchar_t* path, std::initializer_list<const wchar_t*> list)
-{
-    const wchar_t* ext = PathFindExtensionW(path);
-    for (const wchar_t* e : list)
-        if (lstrcmpiW(ext, e) == 0) return true;
-    return false;
-}
-static bool IsZip(const wchar_t* p) { return HasExt(p, { L".zip" }); }
-static bool IsPdf(const wchar_t* p) { return HasExt(p, { L".pdf" }); }
-// Must match viewer.cpp, or ZIP page numbers would not line up.
-static bool IsMedia(const wchar_t* path)
-{
-    const wchar_t* ext = PathFindExtensionW(path);
-    if (!*ext) return false;
-    static const wchar_t known[] =
-        L",mp4,m4v,m4a,m4b,m4r,mov,3gp,3g2,mj2,f4v,f4a,mkv,mka,mk3d,webm,avi,divx,"
-        L"wmv,wma,asf,flv,mpg,mpeg,mpe,vob,m1v,m2v,ts,m2t,m2ts,mts,mp1,mp2,mp3,mpa,"
-        L"aac,ac3,eac3,flac,wav,w64,aif,aiff,aifc,caf,au,snd,ogg,oga,ogv,ogm,spx,"
-        L"opus,amr,awb,ape,wv,tta,tak,mpc,dts,dtshd,thd,mlp,ra,rm,rmvb,mxf,gxf,nut,"
-        L"nsv,dv,y4m,ivf,h261,h263,h264,264,h265,265,hevc,vvc,266,obu,mjpg,mjpeg,"
-        L"vc1,dsf,dff,voc,swf,wtv,dvr-ms,roq,bik,bk2,smk,str,pva,amv,";
-    const std::wstring wanted = L"," + std::wstring(ext + 1) + L",";
-    return StrStrIW(known, wanted.c_str()) != nullptr;
-}
+static bool IsZip(const wchar_t* p) { return lstrcmpiW(PathFindExtensionW(p), L".zip") == 0; }
+static bool IsPdf(const wchar_t* p) { return lstrcmpiW(PathFindExtensionW(p), L".pdf") == 0; }
 
 static HANDLE OpenShared(const wchar_t* path, DWORD flags)
 {
@@ -778,13 +756,16 @@ static void XmpParse(const uint8_t* data, size_t size, const wchar_t* name, XvPa
 {
     if (!data || !size) return;
     const Exiv2Api& api = GetExiv2();
-    if (!IsPdf(name) && !IsMedia(name) && api.Read(data, size, raw) && !raw.empty())
-        return;
-    raw.clear();
     std::string packet = FindPacket(data, size, IsPdf(name));
-    if (packet.empty()) return;
-    packet.append(128, ' '); // Exiv2's XMP type test needs at least 80 bytes
-    api.Read(reinterpret_cast<const uint8_t*>(packet.data()), packet.size(), raw);
+    if (!packet.empty()) {
+        packet.append(128, ' '); // Exiv2's XMP type test needs at least 80 bytes
+        if (api.Read(reinterpret_cast<const uint8_t*>(packet.data()), packet.size(), raw) &&
+            !raw.empty())
+            return;
+        raw.clear();
+    }
+    if (!IsPdf(name) && size <= 64u * 1024 * 1024)
+        api.Read(data, size, raw);
 }
 
 // ================================================================ ZIP entries (7z.dll)
@@ -939,22 +920,6 @@ static CreateObjectFn GetSevenZip()
 
 struct ZipPage { UINT32 index; std::wstring name; };
 
-// viewer.dll has already loaded these if the ZIP holds files that need them.
-static bool IsZipPage(const wchar_t* name)
-{
-    if (HasExt(name, { L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".webp",
-                       L".jxl", L".gif" }))
-        return true;
-    if (IsPdf(name)) return GetModuleHandleW(L"pdfium.dll") != nullptr;
-    if (HasExt(name, { L".psd", L".psb" }))
-        return GetModuleHandleW(L"psd_sdk.dll") != nullptr;
-    if (!IsMedia(name)) return false;
-    for (int v = 58; v <= 70; ++v)
-        if (GetModuleHandleW((L"avformat-" + std::to_wstring(v) + L".dll").c_str()))
-            return true;
-    return false;
-}
-
 struct ZipArchive {
     IInArchive_* handler = nullptr;
     bool open = false;
@@ -984,7 +949,7 @@ struct ZipArchive {
     ZipArchive(const ZipArchive&) = delete;
     ZipArchive& operator=(const ZipArchive&) = delete;
 
-    // The same filter and order as viewer.cpp.
+    // Every file outside __MACOSX, in natural order; viewer.cpp must count the same way.
     std::vector<ZipPage> Pages() const
     {
         typedef void (WINAPI* FreeFn)(BSTR);
@@ -1003,8 +968,7 @@ struct ZipArchive {
             handler->GetProperty(i, 6 /* folder */, &isDir);
             const bool folder = isDir.vt == VT_BOOL && isDir.boolVal != VARIANT_FALSE;
             if (name.vt == VT_BSTR && name.bstrVal) {
-                if (!folder && !wcsstr(name.bstrVal, L"__MACOSX") &&
-                    IsZipPage(name.bstrVal))
+                if (!folder && !wcsstr(name.bstrVal, L"__MACOSX"))
                     pages.push_back({ i, name.bstrVal });
                 if (release) release(name.bstrVal);
             }
@@ -1018,8 +982,7 @@ struct ZipArchive {
     // The start of one entry (all of it, unless it is very large).
     std::vector<BYTE> Read(const ZipPage& page) const
     {
-        const size_t limit =
-            (IsMedia(page.name.c_str()) ? 8u : 64u) * 1024u * 1024u;
+        const size_t limit = 64u * 1024u * 1024u;
         EntryExtractor* callback = new EntryExtractor(page.index, limit);
         handler->Extract(&page.index, 1, 0, callback); // "aborted" at the limit is fine
         std::vector<BYTE> data = std::move(callback->out->data);
