@@ -1,0 +1,10 @@
+XMP-xmp:Advisory
+XMP-dc:Creator
+XMP-dc:Date
+XMP-dc:Description
+XMP-dc:Identifier
+XMP-dc:Language
+XMP-dc:Source
+XMP-dc:Subject
+XMP-dc:Title
+XMP-dc:Type
