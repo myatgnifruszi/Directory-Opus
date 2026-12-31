@@ -1219,7 +1219,7 @@ static XmpGeometry ResolveGeometry(HWND viewer, const XmpLayout& l)
     const int minCol = std::min(XmpPx(kMinColumn, dpi), minW / 2);
 
     XmpGeometry g = {};
-    g.w = XmpClamp(l.hasSize ? XmpPx(l.w, dpi) : monW / 2, minW, monW);
+    g.w = XmpClamp(l.hasSize ? XmpPx(l.w, dpi) : monW / 3, minW, monW);
     g.h = XmpClamp(l.hasSize ? XmpPx(l.h, dpi) : monH / 2, 1, monH);
     g.divider = XmpClamp(l.hasDivider ? XmpPx(l.divider, dpi) : g.w / 2,
                          minCol, g.w - minCol);
