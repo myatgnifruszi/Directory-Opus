@@ -331,12 +331,11 @@ static std::string XmpClean(std::string v)
     return v;
 }
 
-// One line of the .txt file.
+// One line of the .txt file: "[Group:]TagName [= Label]".
 struct XmpRequest {
-    std::string group;              // empty: any group
-    std::vector<std::string> names; // usually one
-    std::string title, label;       // leaf as written; optional override
-    bool wild = false;
+    std::string group;       // empty: any group
+    std::string name, label; // label: optional override
+    bool valid = false, wild = false;
 };
 
 static std::string XmpTrim(const std::string& s)
@@ -373,49 +372,13 @@ static XmpRequest XmpParseRequest(const std::string& line)
     const size_t eq = line.find('=');
     const std::string key = XmpTrim(line.substr(0, eq));
     if (eq != std::string::npos) r.label = XmpTrim(line.substr(eq + 1));
-    r.title = key;
-    std::string group, name;
-
-    if (StrCmpNIA(key.c_str(), "Xmp.", 4) == 0) { // legacy exiv2 key
-        const size_t dot = key.find('.', 4);
-        if (dot == std::string::npos) return r;
-        std::string ns = key.substr(4, dot - 4);
-        if (lstrcmpiA(ns.c_str(), "iptc") == 0) ns = "iptcCore";
-        if (lstrcmpiA(ns.c_str(), "MicrosoftPhoto") == 0) ns = "microsoft";
-        group = "XMP-" + ns;
-        std::string leaf;
-        for (std::string part : XmpSplit(key.substr(dot + 1), '/')) {
-            part = part.substr(0, part.find('['));
-            const size_t colon = part.find(':');
-            if (colon != std::string::npos) part.erase(0, colon + 1);
-            leaf = part;
-            name += part; // ExifTool's flattened struct naming
-        }
-        r.title = leaf;
-        static const char* const contact[][2] = {
-            { "CiAdrExtadr", "CreatorAddress" },     { "CiAdrCity", "CreatorCity" },
-            { "CiAdrRegion", "CreatorRegion" },      { "CiAdrPcode", "CreatorPostalCode" },
-            { "CiAdrCtry", "CreatorCountry" },       { "CiTelWork", "CreatorWorkTelephone" },
-            { "CiEmailWork", "CreatorWorkEmail" },   { "CiUrlWork", "CreatorWorkURL" } };
-        for (const auto& c : contact) {
-            if (lstrcmpiA(leaf.c_str(), c[0]) == 0) name = r.title = c[1];
-            if (lstrcmpiA(name.c_str(), "CreatorContactInfo") == 0)
-                r.names.push_back(c[1]);
-        }
-    } else {
-        const size_t colon = key.rfind(':');
-        if (colon != std::string::npos) group = key.substr(0, colon);
-        name = r.title = key.substr(colon == std::string::npos ? 0 : colon + 1);
-    }
-    if (key.empty() || key[0] == '-' || name.empty() ||
-        !XmpSafe(group, ":*") || !XmpSafe(name, "*?#")) {
-        r.names.clear();
-        return r;
-    }
-    r.group = group;
-    if (r.names.empty()) r.names.push_back(name);
-    r.wild = name.find_first_of("*?") != std::string::npos ||
-             lstrcmpiA(name.c_str(), "All") == 0;
+    const size_t colon = key.rfind(':');
+    if (colon != std::string::npos) r.group = key.substr(0, colon);
+    r.name = key.substr(colon == std::string::npos ? 0 : colon + 1);
+    r.valid = !r.name.empty() && key[0] != '-' &&
+              XmpSafe(r.group, ":*") && XmpSafe(r.name, "*?#");
+    r.wild = r.valid && (r.name.find_first_of("*?") != std::string::npos ||
+                         lstrcmpiA(r.name.c_str(), "All") == 0);
     return r;
 }
 
@@ -425,14 +388,14 @@ static std::string XmpArguments(const std::vector<XmpRequest>& requests, bool sh
                        "-G0:1\n-s\n-a\n-ec\n-sep\n, \n";
     // A group prefix on every tag means none can be read as an option.
     for (const XmpRequest& r : requests)
-        for (const std::string& name : r.names)
+        if (r.valid)
             args += "-" + (r.group.empty() ? std::string("All") : r.group) + ":" +
-                    name + "\n";
+                    r.name + "\n";
     if (showMissing) args += "-XMP:All\n"; // tells whether the file has any XMP
     return args;
 }
 
-static bool XmpMatches(const XmpRequest& r, const std::string& name, const ExifTag& tag)
+static bool XmpMatches(const XmpRequest& r, const ExifTag& tag)
 {
     const std::vector<std::string> have = XmpSplit(tag.group, ':');
     for (std::string want : XmpSplit(r.group, ':')) {
@@ -443,7 +406,7 @@ static bool XmpMatches(const XmpRequest& r, const std::string& name, const ExifT
             }))
             return false;
     }
-    const std::string bare = name.substr(0, name.find('#'));
+    const std::string bare = r.name.substr(0, r.name.find('#'));
     return lstrcmpiA(bare.c_str(), "All") == 0 ||
            PathMatchSpecA(tag.name.c_str(), bare.c_str());
 }
@@ -483,22 +446,20 @@ static XmpList XmpSelect(const ExifTags& raw, const std::vector<XmpRequest>& req
     for (int pass = 0; pass < 2; ++pass) { // named tags claim before wildcards
         for (size_t w = 0; w < requests.size(); ++w) {
             const XmpRequest& r = requests[w];
-            if (r.wild != (pass == 1)) continue;
-            for (const std::string& name : r.names) {
-                size_t best = raw.size();
-                for (size_t i = 0; i < raw.size(); ++i) {
-                    if (used[i] || !XmpMatches(r, name, raw[i])) continue;
-                    if (r.wild) {
-                        hits[w].push_back(i);
-                        used[i] = 1;
-                    } else if (best == raw.size() || score(i) > score(best)) {
-                        best = i;
-                    }
+            if (!r.valid || r.wild != (pass == 1)) continue;
+            size_t best = raw.size();
+            for (size_t i = 0; i < raw.size(); ++i) {
+                if (used[i] || !XmpMatches(r, raw[i])) continue;
+                if (r.wild) {
+                    hits[w].push_back(i);
+                    used[i] = 1;
+                } else if (best == raw.size() || score(i) > score(best)) {
+                    best = i;
                 }
-                if (best != raw.size()) {
-                    hits[w].push_back(best);
-                    used[best] = 1;
-                }
+            }
+            if (best != raw.size()) {
+                hits[w].push_back(best);
+                used[best] = 1;
             }
         }
     }
@@ -511,11 +472,10 @@ static XmpList XmpSelect(const ExifTags& raw, const std::vector<XmpRequest>& req
                                 XmpWide(XmpClean(raw[i].value)) });
         if (!showMissing || raw.empty() || r.wild || !hits[w].empty()) continue;
         bool covered = false; // already shown by an overlapping line
-        for (const std::string& name : r.names)
-            for (size_t i = 0; i < raw.size() && !covered; ++i)
-                covered = used[i] && XmpMatches(r, name, raw[i]);
+        for (size_t i = 0; r.valid && i < raw.size() && !covered; ++i)
+            covered = used[i] && XmpMatches(r, raw[i]);
         if (!covered)
-            fields->push_back({ r.label.empty() ? XmpTitle(r.title) : XmpWide(r.label),
+            fields->push_back({ r.label.empty() ? XmpTitle(r.name) : XmpWide(r.label),
                                 std::wstring() });
     }
     return fields;
@@ -696,7 +656,7 @@ static void SaveXmpLayout(const XmpLayout& layout)
 }
 
 struct XmpStore {
-    GlobalMutex mutex; // also serializes every exiv2 call
+    GlobalMutex mutex;
     std::vector<std::string> wanted;
     bool showMissing = false;     // "@ShowMissing" in xmp.txt
     unsigned long long stamp = 0; // of the file named by XmpLayoutStore::file
@@ -775,8 +735,6 @@ static void XmpReload(XmpStore& store)
             continue;
         }
 
-        XmpReplace(line, "Xmp.Iptc4xmpCore.", "Xmp.iptc.");
-        XmpReplace(line, "Xmp.Iptc4xmpExt.", "Xmp.iptcExt.");
         store.wanted.push_back(line);
     }
     shared.layout = layout;
