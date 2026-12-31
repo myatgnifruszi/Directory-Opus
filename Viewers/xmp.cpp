@@ -14,6 +14,7 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <wchar.h>
 #include <algorithm>
@@ -498,6 +499,144 @@ static XmpList XmpSelect(const XvPairs& raw, const std::vector<std::string>& wan
 
 // ---- Configuration and cache
 
+// XMP-LAYOUT-PATCH
+struct XmpLayout {
+    bool hasPos, hasSize, hasDivider;
+    int x, y; // relative to the top-left of the target area
+    int w, h, divider;
+};
+struct XmpGeometry { int x, y, w, h, divider; }; // x, y in screen coordinates
+enum { kZoneNone, kZoneMove, kZoneLeft, kZoneRight, kZoneDivider };
+static const int kMinWidth = 120, kMinColumn = 24;
+static const int kEdgeGrip = 6, kDividerGrip = 5, kHalfGap = 4;
+
+struct XmpLayoutStore {
+    GlobalMutex mutex;
+    XmpLayout layout = {};
+    std::wstring file; // the .txt chosen by XmpReload
+};
+static XmpLayoutStore& GetLayoutStore()
+{
+    static XmpLayoutStore s;
+    return s;
+}
+static XmpLayout CurrentLayout()
+{
+    XmpLayoutStore& s = GetLayoutStore();
+    Lock lock(s.mutex.cs);
+    return s.layout;
+}
+
+static const char kXmpDefaults[] =
+    "# XMP Overlay: one tag per line. Lines starting with # or ; are comments.\r\n"
+    "Xmp.dc.Creator\r\nXmp.Iptc4xmpCore.CreatorContactInfo\r\n"
+    "Xmp.iptcExt.CreatorIdentifier\r\nXmp.dc.Date\r\nXmp.dc.Language\r\n"
+    "Xmp.dc.Source\r\nXmp.dc.Subject\r\nXmp.dc.Title\r\nXmp.dc.Type\r\n";
+
+static bool XmpReadText(const wchar_t* path, std::string& text)
+{
+    const HANDLE f = OpenShared(path, FILE_ATTRIBUTE_NORMAL);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER n = {};
+    DWORD got = 0;
+    bool ok = GetFileSizeEx(f, &n) && n.QuadPart >= 0 && n.QuadPart <= 1024 * 1024;
+    if (ok) {
+        text.assign((size_t)n.QuadPart, '\0');
+        if (!text.empty())
+            ok = ReadFile(f, &text[0], (DWORD)text.size(), &got, nullptr) &&
+                 got == text.size();
+    }
+    CloseHandle(f);
+    return ok;
+}
+
+static bool XmpWriteHandle(HANDLE f, const std::string& text)
+{
+    DWORD put = 0;
+    return WriteFile(f, text.data(), (DWORD)text.size(), &put, nullptr) &&
+           put == text.size();
+}
+
+static bool XmpWriteText(const std::wstring& path, const std::string& text)
+{
+    // Preferred: write a temporary file, then swap it in.
+    const std::wstring temp = path + L".tmp";
+    HANDLE f = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        const bool written = XmpWriteHandle(f, text);
+        CloseHandle(f);
+        if (written && ReplaceFileW(path.c_str(), temp.c_str(), nullptr,
+                                    REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr))
+            return true;
+        DeleteFileW(temp.c_str());
+    }
+    // Fallback: overwrite in place (needs write access to the file only).
+    f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    const bool ok = XmpWriteHandle(f, text) && SetEndOfFile(f);
+    CloseHandle(f);
+    return ok;
+}
+
+// Rewrites only the @Pos, @Size and @Divider lines; all other bytes are kept.
+static void SaveXmpLayout(const XmpLayout& layout)
+{
+    XmpLayoutStore& s = GetLayoutStore();
+    Lock lock(s.mutex.cs);
+    s.layout = layout; // kept for this session even if the file is read-only
+    if (s.file.empty()) return;
+
+    std::string text;
+    if (!XmpReadText(s.file.c_str(), text)) {
+        if (GetLastError() != ERROR_FILE_NOT_FOUND) return; // never clobber
+        text = kXmpDefaults;
+    }
+    if (text.compare(0, 2, "\xFF\xFE") == 0 || text.compare(0, 2, "\xFE\xFF") == 0)
+        return; // UTF-16 is not supported
+
+    static const char* const keys[3] = { "@Pos=", "@Size=", "@Divider=" };
+    char values[3][64];
+    snprintf(values[0], 64, "@Pos=%d,%d", layout.x, layout.y);
+    snprintf(values[1], 64, "@Size=%d,%d", layout.w, layout.h);
+    snprintf(values[2], 64, "@Divider=%d", layout.divider);
+
+    const char* eol = text.find("\r\n") != std::string::npos ||
+                      text.find('\n') == std::string::npos ? "\r\n" : "\n";
+    const size_t bom = text.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;
+    std::string out = text.substr(0, bom);
+    bool done[3] = {};
+    for (size_t p = bom; p < text.size();) {
+        const size_t nl = text.find('\n', p);
+        const size_t next = nl == std::string::npos ? text.size() : nl + 1;
+        size_t stop = nl == std::string::npos ? text.size() : nl;
+        if (stop > p && text[stop - 1] == '\r') --stop;
+        const std::string line = text.substr(p, stop - p);
+        const size_t a = line.find_first_not_of(" \t");
+        int which = -1;
+        for (int k = 0; k < 3 && a != std::string::npos; ++k)
+            if (StrCmpNIA(line.c_str() + a, keys[k], (int)strlen(keys[k])) == 0)
+                which = k;
+        if (which < 0) {
+            out.append(text, p, next - p);
+        } else if (!done[which]) { // later duplicates are dropped
+            out += values[which];
+            out.append(text, stop, next - stop);
+            done[which] = true;
+        }
+        p = next;
+    }
+    for (int k = 0; k < 3; ++k) {
+        if (done[k]) continue;
+        if (out.size() > bom && out.back() != '\n') out += eol;
+        out += values[k];
+        out += eol;
+    }
+    if (out != text && !XmpWriteText(s.file, out))
+        OutputDebugStringW(L"[xmp] could not save the layout\n");
+}
+
 struct XmpStore {
     GlobalMutex mutex; // also serializes every exiv2 call
     std::vector<std::string> wanted;
@@ -521,24 +660,41 @@ static void XmpReload(XmpStore& store)
     wchar_t module[32768] = {};
     GetModuleFileNameW(g_module, module, 32768);
     std::wstring folder = module;
-    folder.erase(folder.find_last_of(L"\\/") + 1);
-    std::wstring file = folder + L"xmp.txt";
+    const size_t cut = folder.find_last_of(L"\\/") + 1;
+    std::wstring name = folder.substr(cut); // e.g. metadata.dll -> metadata.txt
+    folder.erase(cut);
+    name = name.substr(0, name.rfind(L'.')) + L".txt";
+
+    std::wstring file = folder + name;
     unsigned long long stamp = XmpStamp(file);
     if (!stamp) {
-        file = folder + L"codec\\xmp.txt";
-        stamp = XmpStamp(file);
+        const std::wstring codec = folder + L"codec\\" + name;
+        const unsigned long long other = XmpStamp(codec);
+        if (other) {
+            file = codec;
+            stamp = other;
+        }
     }
     if (store.loaded && file == store.file && stamp == store.stamp) return;
 
-    std::string text =
-        "Xmp.dc.Creator\nXmp.Iptc4xmpCore.CreatorContactInfo\n"
-        "Xmp.iptcExt.CreatorIdentifier\nXmp.dc.Date\nXmp.dc.Language\n"
-        "Xmp.dc.Source\nXmp.dc.Subject\nXmp.dc.Title\nXmp.dc.Type\n";
+    XmpLayoutStore& shared = GetLayoutStore();
+    Lock layoutLock(shared.mutex.cs); // no save can slip in while reading
+    if (!stamp) { // neither exists: create one beside the DLL
+        const HANDLE f = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr,
+                                     CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            XmpWriteHandle(f, kXmpDefaults);
+            CloseHandle(f);
+            stamp = XmpStamp(file);
+        }
+    }
+    std::string text = kXmpDefaults;
     if (stamp) {
         const Bytes bytes = ReadFileBytes(file.c_str());
         text = bytes ? std::string(bytes->begin(), bytes->end()) : std::string();
     }
     if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);
+    XmpLayout layout = {};
 
     store.wanted.clear();
     store.showMissing = false;
@@ -550,14 +706,38 @@ static void XmpReload(XmpStore& store)
         const size_t a = line.find_first_not_of(" \t\r");
         if (a == std::string::npos || line[a] == '#' || line[a] == ';') continue;
         line = line.substr(a, line.find_last_not_of(" \t\r") - a + 1);
-        if (lstrcmpiA(line.c_str(), "@ShowMissing") == 0) {
-            store.showMissing = true;
+        if (line[0] == '@') { // directives are never tag names
+            int x = 0, y = 0;
+            char extra = 0;
+            if (lstrcmpiA(line.c_str(), "@ShowMissing") == 0) {
+                store.showMissing = true;
+            } else if (StrCmpNIA(line.c_str(), "@Pos=", 5) == 0) {
+                if (sscanf(line.c_str() + 5, "%d , %d %c", &x, &y, &extra) == 2) {
+                    layout.x = x;
+                    layout.y = y;
+                    layout.hasPos = true;
+                }
+            } else if (StrCmpNIA(line.c_str(), "@Size=", 6) == 0) {
+                if (sscanf(line.c_str() + 6, "%d , %d %c", &x, &y, &extra) == 2 &&
+                    x > 0 && y > 0) {
+                    layout.w = x;
+                    layout.h = y;
+                    layout.hasSize = true;
+                }
+            } else if (StrCmpNIA(line.c_str(), "@Divider=", 9) == 0) {
+                if (sscanf(line.c_str() + 9, "%d %c", &x, &extra) == 1 && x > 0) {
+                    layout.divider = x;
+                    layout.hasDivider = true;
+                }
+            }
             continue;
         }
         XmpReplace(line, "Xmp.Iptc4xmpCore.", "Xmp.iptc.");
         XmpReplace(line, "Xmp.Iptc4xmpExt.", "Xmp.iptcExt.");
         store.wanted.push_back(line);
     }
+    shared.layout = layout;
+    shared.file = file;
     store.file = file;
     store.stamp = stamp;
     store.loaded = true;
@@ -922,7 +1102,11 @@ struct Overlay {
     XmpList list;
     long long entry = -1; // ZIP page on screen
     bool pending = false, pressed = false, dirty = false;
-    RECT drawn = {}; // the area the current bitmap was laid out for
+    XmpGeometry shown = {}; // geometry of the window on screen
+    int drag = kZoneNone;
+    XmpGeometry start = {}; // geometry when the drag began
+    XmpLayout live = {};    // layout while dragging
+    POINT anchor = {};      // cursor position when the drag began
 };
 
 static bool HasClass(HWND hwnd, const wchar_t* wanted)
@@ -943,17 +1127,96 @@ static RECT TargetArea(HWND viewer)
     return area;
 }
 
-static bool Render(Overlay& o, const RECT& area)
+// Applies the defaults and limits to a saved (or partly saved) layout.
+static XmpGeometry ResolveGeometry(HWND viewer, const XmpLayout& l)
 {
     MONITORINFO mi = {};
     mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(MonitorFromWindow(o.viewer, MONITOR_DEFAULTTONEAREST), &mi);
-    const int monitor = mi.rcMonitor.right - mi.rcMonitor.left;
-    const int width = std::min<int>(std::max(240, monitor * 30 / 100),
-                                    area.right - area.left);
-    const int maxHeight = area.bottom - area.top;
-    const int label = width * 23 / 100, valueX = label + 8;
-    if (width <= valueX || maxHeight <= 0) return false;
+    GetMonitorInfoW(MonitorFromWindow(viewer, MONITOR_DEFAULTTONEAREST), &mi);
+    const RECT area = TargetArea(viewer);
+    const int maxW = std::max<int>(kMinWidth, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+    const int maxH = std::max<int>(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+
+    XmpGeometry g = {};
+    g.w = l.hasSize ? l.w : (int)(mi.rcMonitor.right - mi.rcMonitor.left) / 2;
+    g.h = l.hasSize ? l.h : (int)(mi.rcMonitor.bottom - mi.rcMonitor.top) / 2;
+    g.w = std::max(kMinWidth, std::min(g.w, maxW));
+    g.h = std::max(1, std::min(g.h, maxH));
+    g.divider = l.hasDivider ? l.divider : g.w / 2;
+    g.divider = std::max(kMinColumn, std::min(g.divider, g.w - kMinColumn));
+    g.x = area.left + (l.hasPos ? l.x : 0);
+    g.y = area.top + (l.hasPos ? l.y : 0);
+    const RECT r = { g.x, g.y, g.x + g.w, g.y + g.h };
+    if (!MonitorFromRect(&r, MONITOR_DEFAULTTONULL)) { // e.g. a monitor was removed
+        g.x = area.left;
+        g.y = area.top;
+    }
+    return g;
+}
+
+static bool KeyDown(int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; }
+static bool PrimaryDown() // GetAsyncKeyState reports physical buttons
+{
+    return KeyDown(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON);
+}
+
+static int HitZone(const Overlay& o)
+{
+    POINT p = {};
+    RECT r = {};
+    if (!IsWindowVisible(o.window) || !GetCursorPos(&p) ||
+        !GetWindowRect(o.window, &r) || !PtInRect(&r, p))
+        return kZoneNone;
+    if (KeyDown(VK_MENU)) return kZoneMove;
+    const int x = p.x - r.left;
+    if (x < kEdgeGrip) return kZoneLeft;
+    if (x >= (r.right - r.left) - kEdgeGrip) return kZoneRight;
+    if (x >= o.shown.divider - kDividerGrip && x <= o.shown.divider + kDividerGrip)
+        return kZoneDivider;
+    return kZoneNone;
+}
+
+static void SetZoneCursor(int zone)
+{
+    SetCursor(LoadCursorW(nullptr, zone == kZoneMove ? IDC_SIZEALL : IDC_SIZEWE));
+}
+
+static void BeginDrag(Overlay& o, int zone)
+{
+    if (!GetCursorPos(&o.anchor)) return;
+    o.start = ResolveGeometry(o.viewer, CurrentLayout());
+    const RECT area = TargetArea(o.viewer);
+    o.live = { true, true, true, (int)(o.start.x - area.left),
+               (int)(o.start.y - area.top), o.start.w, o.start.h, o.start.divider };
+    o.drag = zone;
+    // Mouse capture is only reliable for the foreground window's thread.
+    SetForegroundWindow(GetAncestor(o.viewer, GA_ROOT));
+    SetCapture(o.window);
+    if (zone == kZoneMove) { // stop the Alt release from opening the menu bar
+        keybd_event(0xE8, 0, 0, 0); // an unassigned key
+        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+    }
+    SetZoneCursor(zone);
+}
+
+static void EndDrag(Overlay& o)
+{
+    if (o.drag == kZoneNone) return;
+    o.drag = kZoneNone; // first: ReleaseCapture re-enters through WM_CAPTURECHANGED
+    if (GetCapture() == o.window) ReleaseCapture();
+    const XmpGeometry g = ResolveGeometry(o.viewer, o.live);
+    if (memcmp(&g, &o.start, sizeof(g)) == 0) return; // a click without movement
+    const RECT area = TargetArea(o.viewer);
+    const XmpLayout saved = { true, true, true, (int)(g.x - area.left),
+                              (int)(g.y - area.top), g.w, g.h, g.divider };
+    SaveXmpLayout(saved);
+}
+
+static bool Render(Overlay& o, const XmpGeometry& g)
+{
+    const int width = g.w, height = g.h, maxHeight = g.h;
+    const int label = g.divider - kHalfGap, valueX = g.divider + kHalfGap;
+    if (width <= valueX || label <= 0 || height <= 0) return false;
 
     NONCLIENTMETRICSW ncm = {};
     ncm.cbSize = sizeof(ncm);
@@ -985,7 +1248,6 @@ static bool Render(Overlay& o, const RECT& area)
         cut[tallest - lines.begin()] = 1;
         total -= line;
     }
-    const int height = (int)std::min<long long>(total, maxHeight);
 
     BITMAPINFO bmi = {};
     bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
@@ -1020,7 +1282,7 @@ static bool Render(Overlay& o, const RECT& area)
             p[0] = p[1] = p[2] = (BYTE)c;
             p[3] = (BYTE)(c + 0xAA * (255 - c) / 255);
         }
-        POINT to = { area.left, area.top }, from = { 0, 0 };
+        POINT to = { g.x, g.y }, from = { 0, 0 };
         SIZE size = { width, height };
         BLENDFUNCTION blend = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
         ok = UpdateLayeredWindow(o.window, nullptr, &to, &size, dc, &from, 0,
@@ -1055,17 +1317,24 @@ static void Refresh(Overlay& o)
     const HWND root = GetAncestor(o.viewer, GA_ROOT);
     if (!o.list || o.list->empty() || o.pressed || !IsWindowVisible(o.viewer) ||
         IsIconic(root)) {
+        EndDrag(o);
         ShowWindow(o.window, SW_HIDE);
         return;
     }
-    const RECT area = TargetArea(o.viewer);
-    if (o.dirty || !EqualRect(&area, &o.drawn)) {
-        if (!Render(o, area)) {
+    const XmpGeometry g =
+        ResolveGeometry(o.viewer, o.drag ? o.live : CurrentLayout());
+    if (o.dirty || g.w != o.shown.w || g.h != o.shown.h ||
+        g.divider != o.shown.divider) {
+        if (!Render(o, g)) {
             ShowWindow(o.window, SW_HIDE);
             return;
         }
-        o.drawn = area;
+        o.shown = g;
         o.dirty = false;
+    } else if (g.x != o.shown.x || g.y != o.shown.y) { // a move needs no repaint
+        SetWindowPos(o.window, nullptr, g.x, g.y, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        o.shown = g;
     }
     const bool top = (GetWindowLongPtrW(root, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
     const bool mine = (GetWindowLongPtrW(o.window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
@@ -1075,14 +1344,90 @@ static void Refresh(Overlay& o)
     if (!IsWindowVisible(o.window)) ShowWindow(o.window, SW_SHOWNOACTIVATE);
 }
 
+static void DragUpdate(Overlay& o)
+{
+    POINT p = {};
+    if (!GetCursorPos(&p)) return;
+    const int dx = p.x - o.anchor.x, dy = p.y - o.anchor.y;
+    XmpGeometry g = o.start;
+    if (o.drag == kZoneMove) {
+        g.x += dx;
+        g.y += dy;
+    } else if (o.drag == kZoneLeft) { // the right edge stays put
+        const int d = std::min(dx, g.w - kMinWidth);
+        g.x += d;
+        g.w -= d;
+    } else if (o.drag == kZoneRight) {
+        g.w = std::max(kMinWidth, g.w + dx);
+    } else if (o.drag == kZoneDivider) {
+        g.divider = std::max(kMinColumn,
+                             std::min(g.divider + dx, g.w - kMinColumn));
+    }
+    const RECT area = TargetArea(o.viewer);
+    o.live = { true, true, true, (int)(g.x - area.left), (int)(g.y - area.top),
+               g.w, g.h, g.divider };
+    Refresh(o);
+}
+
+// The window is click-through except while the cursor is on an interactive zone.
+// HTTRANSPARENT alone cannot pass clicks to other threads or processes.
+static void PollMouse(Overlay& o)
+{
+    if (o.drag) {
+        if (PrimaryDown()) DragUpdate(o);
+        else EndDrag(o);
+        return;
+    }
+    if (PrimaryDown()) return; // do not interfere with a press or drag elsewhere
+    const LONG_PTR style = GetWindowLongPtrW(o.window, GWL_EXSTYLE);
+    const LONG_PTR wanted = HitZone(o) != kZoneNone
+        ? style & ~(LONG_PTR)WS_EX_TRANSPARENT
+        : style | WS_EX_TRANSPARENT;
+    if (wanted != style) SetWindowLongPtrW(o.window, GWL_EXSTYLE, wanted);
+}
+
 static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     Overlay* o = reinterpret_cast<Overlay*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    if (msg == WM_NCHITTEST) return HTTRANSPARENT;
+    if (msg == WM_NCHITTEST)
+        return o && (o->drag || HitZone(*o)) ? HTCLIENT : HTTRANSPARENT;
     if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
-    if (o && (msg == WM_TIMER || msg == kRefresh)) {
-        try { Refresh(*o); } catch (...) { o->list.reset(); }
-        return 0;
+    if (o) {
+        try {
+            switch (msg) {
+            case WM_TIMER:
+                if (wp == 2) PollMouse(*o);
+                else Refresh(*o);
+                return 0;
+            case kRefresh:
+                Refresh(*o);
+                return 0;
+            case WM_SETCURSOR: {
+                const int zone = o->drag ? o->drag : HitZone(*o);
+                if (!zone) break;
+                SetZoneCursor(zone);
+                return TRUE;
+            }
+            case WM_LBUTTONDOWN: {
+                const int zone = HitZone(*o);
+                if (zone) BeginDrag(*o, zone);
+                return 0;
+            }
+            case WM_MOUSEMOVE:
+                if (o->drag) {
+                    SetZoneCursor(o->drag);
+                    DragUpdate(*o);
+                }
+                return 0;
+            case WM_LBUTTONUP:
+                if (o->drag) DragUpdate(*o);
+                EndDrag(*o);
+                return 0;
+            case WM_CAPTURECHANGED:
+                EndDrag(*o);
+                return 0;
+            }
+        } catch (...) { o->list.reset(); }
     }
     if (o && msg == WM_NCDESTROY) o->window = nullptr;
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1106,6 +1451,8 @@ static void EnsureWindow(Overlay& o)
     if (!o.window) return;
     SetWindowLongPtrW(o.window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&o));
     SetTimer(o.window, 1, 100, nullptr); // follows moves, hiding and Z order
+    SetTimer(o.window, 2, 30, nullptr);  // hover detection and drag tracking
+    o.drag = kZoneNone;
     o.dirty = true;
 }
 
