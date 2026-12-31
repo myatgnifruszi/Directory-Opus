@@ -33,7 +33,6 @@ extern "C" {
 #define PLUGIN_EXPORT extern "C" __declspec(dllexport)
 
 static HINSTANCE g_module;
-typedef std::shared_ptr<std::vector<BYTE>> Bytes;
 
 struct Lock {
     CRITICAL_SECTION& cs;
@@ -75,22 +74,6 @@ static HANDLE OpenShared(const wchar_t* path, DWORD flags)
     return CreateFileW(path, GENERIC_READ,
                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                        nullptr, OPEN_EXISTING, flags, nullptr);
-}
-
-static Bytes ReadFileBytes(const wchar_t* path) // small files only (xmp.txt)
-{
-    const HANDLE f = OpenShared(path, FILE_ATTRIBUTE_NORMAL);
-    if (f == INVALID_HANDLE_VALUE) return nullptr;
-    Bytes data;
-    LARGE_INTEGER n = {};
-    DWORD got = 0;
-    if (GetFileSizeEx(f, &n) && n.QuadPart > 0 && n.QuadPart <= 1024 * 1024) {
-        data = std::make_shared<std::vector<BYTE>>((size_t)n.QuadPart);
-        if (!ReadFile(f, data->data(), (DWORD)n.QuadPart, &got, nullptr)) data.reset();
-        else data->resize(got);
-    }
-    CloseHandle(f);
-    return data;
 }
 
 template <class T>
@@ -509,7 +492,7 @@ struct XmpLayout { // 96-DPI units, fractional so physical pixels round-trip exa
     double w, h, divider; // h is the maximum height budget
 };
 struct XmpGeometry { int x, y, w, h, divider; }; // physical pixels, screen x/y
-enum { kZoneNone, kZoneMove, kZoneLeft, kZoneRight, kZoneDivider };
+enum { kZoneNone, kZoneLeft, kZoneRight, kZoneDivider };
 static const int kMinWidth = 120, kMinColumn = 24; // 96-DPI units
 static const int kEdgeGrip = 6;
 
@@ -676,10 +659,8 @@ static void SaveXmpLayout(const XmpLayout& layout)
 struct XmpStore {
     GlobalMutex mutex; // also serializes every exiv2 call
     std::vector<std::string> wanted;
-    bool showMissing = false; // "@ShowMissing" in xmp.txt
-    std::wstring file;
-    unsigned long long stamp = 0;
-    bool loaded = false;
+    bool showMissing = false;     // "@ShowMissing" in xmp.txt
+    unsigned long long stamp = 0; // of the file named by XmpLayoutStore::file
     std::unordered_map<std::wstring, XmpList> cache;
 };
 
@@ -711,15 +692,12 @@ static void XmpReload(XmpStore& store)
             stamp = other;
         }
     }
-    if (store.loaded && file == store.file && stamp == store.stamp) return;
-
     XmpLayoutStore& shared = GetLayoutStore();
     Lock layoutLock(shared.mutex.cs); // no save can slip in while reading
+    if (file == shared.file && stamp == store.stamp) return;
+
     std::string text; // stays empty if missing or unreadable
-    if (stamp) {
-        const Bytes bytes = ReadFileBytes(file.c_str());
-        text = bytes ? std::string(bytes->begin(), bytes->end()) : std::string();
-    }
+    if (stamp && !XmpReadText(file.c_str(), text)) text.clear();
     if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);
     XmpLayout layout = {};
 
@@ -764,9 +742,7 @@ static void XmpReload(XmpStore& store)
     }
     shared.layout = layout;
     shared.file = file;
-    store.file = file;
     store.stamp = stamp;
-    store.loaded = true;
     store.cache.clear();
 }
 
@@ -1128,13 +1104,11 @@ struct Overlay {
     XmpList list;
     long long entry = -1; // ZIP page on screen
     bool pending = false, pressed = false, dirty = false;
-    XmpGeometry shown = {}; // window on screen; h is the fitted height
-    int budget = 0;         // height limit used by the last Render
-    UINT dpi = 96;          // DPI used by the last Render
+    XmpGeometry drawn = {}; // geometry last rendered; h is the height limit
+    UINT dpi = 96;          // DPI last rendered
     int drag = kZoneNone;
     XmpGeometry start = {}, live = {}; // physical pixels while dragging
-    UINT dragDpi = 96;
-    POINT anchor = {};      // cursor position of the button press
+    int anchorX = 0;                   // cursor x of the button press
 };
 
 // ---- DPI support, bound at run time
@@ -1256,58 +1230,53 @@ static XmpGeometry ResolveGeometry(HWND viewer, const XmpLayout& l)
 
 // ---- Mouse
 
-static bool KeyDown(int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; }
 static bool PrimaryDown() // GetAsyncKeyState reports physical buttons
 {
-    return KeyDown(GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON);
+    const int key = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+    return (GetAsyncKeyState(key) & 0x8000) != 0;
 }
 
-static int HitZoneAt(const Overlay& o, POINT p)
+static POINT CursorPoint()
 {
-    const XmpDpiScope aware; // physical pixels
+    POINT p = { -1000000, -1000000 }; // hits nothing if the query fails
+    GetCursorPos(&p);
+    return p;
+}
+
+// Callers hold an XmpDpiScope, so everything here is in physical pixels.
+static int HitZone(const Overlay& o, POINT p)
+{
     RECT r = {};
     if (!IsWindowVisible(o.window) || !GetWindowRect(o.window, &r) || !PtInRect(&r, p))
         return kZoneNone;
-    if (KeyDown(VK_MENU)) return kZoneMove;
     const int x = p.x - r.left;
     const int edge = XmpPx(kEdgeGrip, o.dpi);
     if (x < edge) return kZoneLeft;
     if (x >= (r.right - r.left) - edge) return kZoneRight;
-    if (x >= o.shown.divider - 1 && x <= o.shown.divider + 1) return kZoneDivider;
+    if (x >= o.drawn.divider - 1 && x <= o.drawn.divider + 1) return kZoneDivider;
     return kZoneNone;
 }
 
-static int HitZone(const Overlay& o)
+static void SetSizeCursor() { SetCursor(LoadCursorW(nullptr, IDC_SIZEWE)); }
+
+static void SetClickThrough(HWND window, bool on)
 {
-    const XmpDpiScope aware; // physical pixels
-    POINT p = {};
-    return GetCursorPos(&p) ? HitZoneAt(o, p) : kZoneNone;
+    const LONG_PTR style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    const LONG_PTR wanted = on ? style | WS_EX_TRANSPARENT
+                               : style & ~(LONG_PTR)WS_EX_TRANSPARENT;
+    if (wanted != style) SetWindowLongPtrW(window, GWL_EXSTYLE, wanted);
 }
 
-static void SetZoneCursor(int zone)
+static void BeginDrag(Overlay& o, int zone, int x)
 {
-    SetCursor(LoadCursorW(nullptr, zone == kZoneMove ? IDC_SIZEALL : IDC_SIZEWE));
-}
-
-static void BeginDrag(Overlay& o, int zone, POINT at)
-{
-    const XmpDpiScope aware;
-    o.anchor = at;
-    o.start = o.shown;    // exact on-screen pixels
-    o.start.h = o.budget; // height limit, not the fitted height
-    o.live = o.start;
-    o.dragDpi = XmpDpi(o.viewer);
+    o.anchorX = x;
+    o.start = o.live = ResolveGeometry(o.viewer, CurrentLayout());
     o.drag = zone;
-    SetWindowLongPtrW(o.window, GWL_EXSTYLE,
-        GetWindowLongPtrW(o.window, GWL_EXSTYLE) & ~(LONG_PTR)WS_EX_TRANSPARENT);
+    SetClickThrough(o.window, false);
     // Mouse capture is only reliable for the foreground window's thread.
     SetForegroundWindow(GetAncestor(o.viewer, GA_ROOT));
     SetCapture(o.window);
-    if (zone == kZoneMove) { // stop the Alt release from opening the menu bar
-        keybd_event(0xE8, 0, 0, 0); // an unassigned key
-        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
-    }
-    SetZoneCursor(zone);
+    SetSizeCursor();
 }
 
 static void EndDrag(Overlay& o)
@@ -1316,15 +1285,14 @@ static void EndDrag(Overlay& o)
     o.drag = kZoneNone; // first: ReleaseCapture re-enters through WM_CAPTURECHANGED
     if (GetCapture() == o.window) ReleaseCapture();
     const XmpGeometry g = o.live, s = o.start;
-    if (memcmp(&g, &s, sizeof(g)) == 0) return; // a click without movement
+    if (g.x == s.x && g.w == s.w && g.divider == s.divider) return; // unchanged
 
     // Only overwrite what the drag changed, so temporary clamps are not persisted.
-    const XmpDpiScope aware;
     const RECT area = TargetArea(o.viewer);
-    const double unit = 96.0 / o.dragDpi;
+    const double unit = 96.0 / o.dpi;
     XmpLayout out = CurrentLayout();
     if (!out.hasPos || g.x != s.x || g.w != s.w) out.x = (g.x - area.left) * unit;
-    if (!out.hasPos || g.y != s.y) out.y = (g.y - area.top) * unit;
+    if (!out.hasPos) out.y = (g.y - area.top) * unit;
     if (!out.hasSize || g.w != s.w) out.w = g.w * unit;
     if (!out.hasSize) out.h = g.h * unit;
     if (!out.hasDivider || g.divider != s.divider) out.divider = g.divider * unit;
@@ -1439,8 +1407,7 @@ static bool Render(Overlay& o, const XmpGeometry& g, const RECT& mon, UINT dpi)
     DeleteObject(font);
     DeleteDC(dc);
     if (ok) {
-        o.shown = { g.x, top, width, finalHeight, g.divider };
-        o.budget = g.h;
+        o.drawn = g;
         o.dpi = dpi;
     }
     return ok;
@@ -1476,8 +1443,8 @@ static void Refresh(Overlay& o)
     const UINT dpi = XmpDpi(o.viewer);
     const XmpGeometry g =
         o.drag ? o.live : ResolveGeometry(o.viewer, CurrentLayout());
-    if (o.dirty || dpi != o.dpi || g.w != o.shown.w || g.h != o.budget ||
-        g.divider != o.shown.divider) {
+    if (o.dirty || dpi != o.dpi || g.w != o.drawn.w || g.h != o.drawn.h ||
+        g.divider != o.drawn.divider) {
         if (!Render(o, g, mon, dpi)) {
             o.dirty = true;
             ShowWindow(o.window, SW_HIDE);
@@ -1485,13 +1452,12 @@ static void Refresh(Overlay& o)
         }
         o.dirty = false;
     } else { // a move needs no repaint
-        const int y = XmpClamp(g.y, mon.top, mon.bottom - o.shown.h);
-        if (g.x != o.shown.x || y != o.shown.y) {
+        RECT r = {};
+        GetWindowRect(o.window, &r);
+        const int y = XmpClamp(g.y, mon.top, mon.bottom - (r.bottom - r.top));
+        if (g.x != r.left || y != r.top)
             SetWindowPos(o.window, nullptr, g.x, y, 0, 0,
                          SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-            o.shown.x = g.x;
-            o.shown.y = y;
-        }
     }
     const bool top = (GetWindowLongPtrW(root, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
     const bool mine = (GetWindowLongPtrW(o.window, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
@@ -1507,26 +1473,23 @@ static void DragUpdate(Overlay& o)
     const XmpDpiScope aware;
     POINT p = {};
     if (!o.drag || !GetCursorPos(&p)) return;
-    const int dx = p.x - o.anchor.x, dy = p.y - o.anchor.y;
+    const int dx = p.x - o.anchorX;
     const RECT m = XmpMonitorRect(o.viewer);
-    XmpGeometry g = o.start;
-    const int minW = std::min(XmpPx(kMinWidth, o.dragDpi), g.w);
-    const int minCol = std::min(XmpPx(kMinColumn, o.dragDpi), minW / 2);
-    if (o.drag == kZoneMove) {
-        g.x = XmpClamp(g.x + dx, m.left, m.right - g.w);
-        g.y = XmpClamp(g.y + dy, m.top, m.bottom - o.shown.h);
-    } else if (o.drag == kZoneLeft) { // the right edge stays put
+    XmpGeometry g = o.start; // already inside the monitor
+    const int minW = std::min(XmpPx(kMinWidth, o.dpi), g.w);
+    const int minCol = std::min(XmpPx(kMinColumn, o.dpi), minW / 2);
+    if (o.drag == kZoneLeft) { // the right edge stays put
         const int right = g.x + g.w;
         g.x = XmpClamp(g.x + dx, m.left, right - minW);
         g.w = right - g.x;
     } else if (o.drag == kZoneRight) {
         g.w = XmpClamp(g.w + dx, minW, m.right - g.x);
-    } else if (o.drag == kZoneDivider) {
+    } else {
         g.divider += dx;
     }
     g.divider = XmpClamp(g.divider, minCol, g.w - minCol);
     o.live = g;
-    Refresh(o); // updates o.shown at once
+    Refresh(o); // repaints at once
 }
 
 // The window is click-through except while the cursor is on an interactive zone.
@@ -1534,28 +1497,25 @@ static void DragUpdate(Overlay& o)
 static void PollMouse(Overlay& o)
 {
     const XmpDpiScope aware;
-    const LONG_PTR style = GetWindowLongPtrW(o.window, GWL_EXSTYLE);
-    if (o.drag) { // never click-through during a drag
-        if (style & WS_EX_TRANSPARENT)
-            SetWindowLongPtrW(o.window, GWL_EXSTYLE,
-                              style & ~(LONG_PTR)WS_EX_TRANSPARENT);
-        DragUpdate(o);
-        if (!PrimaryDown()) EndDrag(o);
+    if (o.drag) { // WM_MOUSEMOVE drives the drag; this only ends an orphaned one
+        if (!PrimaryDown()) {
+            DragUpdate(o);
+            EndDrag(o);
+        }
         return;
     }
     if (PrimaryDown()) return; // do not interfere with a press or drag elsewhere
-    const LONG_PTR wanted = HitZone(o) != kZoneNone
-        ? style & ~(LONG_PTR)WS_EX_TRANSPARENT
-        : style | WS_EX_TRANSPARENT;
-    if (wanted != style) SetWindowLongPtrW(o.window, GWL_EXSTYLE, wanted);
+    SetClickThrough(o.window, HitZone(o, CursorPoint()) == kZoneNone);
 }
 
 static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
-    const XmpDpiScope aware; // physical pixels
+    const XmpDpiScope aware; // physical pixels for every message below
     Overlay* o = reinterpret_cast<Overlay*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    if (msg == WM_NCHITTEST)
-        return o && (o->drag || HitZone(*o)) ? HTCLIENT : HTTRANSPARENT;
+    if (msg == WM_NCHITTEST) {
+        const POINT p = { (short)LOWORD(lp), (short)HIWORD(lp) };
+        return o && (o->drag || HitZone(*o, p)) ? HTCLIENT : HTTRANSPARENT;
+    }
     if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
     if (o) {
         try {
@@ -1571,26 +1531,24 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 o->dirty = true;
                 PostMessageW(hwnd, kRefresh, 0, 0);
                 return 0;
-            case WM_SETCURSOR: {
-                const int zone = o->drag ? o->drag : HitZone(*o);
-                if (!zone) break;
-                SetZoneCursor(zone);
+            case WM_SETCURSOR:
+                if (!o->drag && !HitZone(*o, CursorPoint())) break;
+                SetSizeCursor();
                 return TRUE;
-            }
             case WM_LBUTTONDOWN: {
                 // Use the press position, not where the cursor has moved to since.
                 POINT at = { (short)LOWORD(lp), (short)HIWORD(lp) };
                 ClientToScreen(hwnd, &at);
-                const int zone = HitZoneAt(*o, at);
+                const int zone = HitZone(*o, at);
                 if (zone) {
-                    BeginDrag(*o, zone, at);
+                    BeginDrag(*o, zone, at.x);
                     DragUpdate(*o);
                 }
                 return 0;
             }
             case WM_MOUSEMOVE:
                 if (o->drag) {
-                    SetZoneCursor(o->drag);
+                    SetSizeCursor(); // no WM_SETCURSOR while captured
                     DragUpdate(*o);
                 }
                 return 0;
