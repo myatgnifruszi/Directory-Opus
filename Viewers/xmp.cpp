@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <string>
+#include <utility>
 
 #define CODEC_API extern "C" __declspec(dllexport)
 
@@ -18,21 +19,32 @@ CODEC_API int xb_init()
     }
 }
 
-// Returns the XMP packet (release with xb_free), or null.
+// Returns the XMP packet (release with xb_free), or null. XMP only.
 CODEC_API char* xb_xmp(const unsigned char* data, size_t size)
 {
     try {
         auto image = Exiv2::ImageFactory::open(data, size);
         image->readMetadata();
-        Exiv2::XmpData real; // without the properties Exiv2 makes up for media
-        for (const auto& d : image->xmpData()) {
-            const std::string group = d.groupName();
-            if (group != "video" && group != "audio") real.add(d);
-        }
         std::string packet;
-        if (real.empty() || Exiv2::XmpParser::encode(packet, real) != 0)
-            return nullptr;
-        return _strdup(packet.c_str());
+        try {
+            Exiv2::XmpData real; // without the properties Exiv2 makes up for media
+            for (const auto& d : image->xmpData()) {
+                try {
+                    const std::string group = d.groupName();
+                    if (group == "video" || group == "audio") continue;
+                    Exiv2::XmpProperties::ns(group); // throws if unregistered
+                    real.add(d);
+                } catch (...) { // skip this property only
+                }
+            }
+            if (real.empty() || Exiv2::XmpParser::encode(packet, real) != 0)
+                packet.clear();
+        } catch (...) {
+            packet.clear();
+        }
+        // The const overload returns the stored packet without re-encoding.
+        if (packet.empty()) packet = std::as_const(*image).xmpPacket();
+        return packet.empty() ? nullptr : _strdup(packet.c_str());
     } catch (...) {
         return nullptr;
     }
@@ -84,8 +96,7 @@ CODEC_API int xb_orientation(const unsigned char* data, size_t size)
 #include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
-namespace Gdiplus { using std::min; using std::max; } // NOMINMAX workaround
-#include <gdiplus.h>
+#include <wincodec.h>
 
 extern "C" {
 #include "viewer plugins.h"
@@ -170,7 +181,7 @@ static bool IsSupportedImage(const wchar_t* path)
 {
     static const wchar_t* const known[] = {
         L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".bmp", L".dib", L".gif",
-        L".tif", L".tiff" };
+        L".tif", L".tiff", L".webp", L".jxl", L".avif" };
     return IsVideo(path) || HasExtension(path, known, sizeof(known) / sizeof(known[0]));
 }
 
@@ -193,6 +204,7 @@ struct Codecs {
     void (__cdecl* exivFree)(char*) = nullptr;
     int (__cdecl* exivOrientation)(const unsigned char*, size_t) = nullptr;
     bool xml = false, exif = false;
+    DWORD xmlError = 0, exifError = 0;
 
     template <class T> static bool Bind(HMODULE m, const char* name, T& fn)
     {
@@ -212,21 +224,29 @@ struct Codecs {
         // expat first, so that exiv2.dll binds to this copy.
         const HMODULE expat = LoadLibraryExW((dir + L"libexpat.dll").c_str(), nullptr,
                                              LOAD_WITH_ALTERED_SEARCH_PATH);
-        if (!expat) return;
-        xml = Bind(expat, "XML_ParserCreateNS", create) &&
-              Bind(expat, "XML_SetUserData", setUser) &&
-              Bind(expat, "XML_SetElementHandler", setElements) &&
-              Bind(expat, "XML_SetCharacterDataHandler", setText) &&
-              Bind(expat, "XML_Parse", parse) &&
-              Bind(expat, "XML_ParserFree", destroy);
+        if (!expat) {
+            xmlError = GetLastError();
+        } else {
+            xml = Bind(expat, "XML_ParserCreateNS", create) &&
+                  Bind(expat, "XML_SetUserData", setUser) &&
+                  Bind(expat, "XML_SetElementHandler", setElements) &&
+                  Bind(expat, "XML_SetCharacterDataHandler", setText) &&
+                  Bind(expat, "XML_Parse", parse) &&
+                  Bind(expat, "XML_ParserFree", destroy);
+            if (!xml) xmlError = GetLastError();
+        }
 
         const HMODULE exiv = LoadLibraryExW((dir + L"exiv2.dll").c_str(), nullptr,
                                             LOAD_WITH_ALTERED_SEARCH_PATH);
         int (__cdecl* init)() = nullptr;
-        if (exiv)
-            exif = Bind(exiv, "xb_init", init) && Bind(exiv, "xb_xmp", exivXmp) &&
+        if (!exiv)
+            exifError = GetLastError();
+        else if (!(Bind(exiv, "xb_init", init) && Bind(exiv, "xb_xmp", exivXmp) &&
                    Bind(exiv, "xb_free", exivFree) &&
-                   Bind(exiv, "xb_orientation", exivOrientation) && init();
+                   Bind(exiv, "xb_orientation", exivOrientation)))
+            exifError = GetLastError();
+        else
+            exif = init() != 0;
     }
 };
 
@@ -234,6 +254,14 @@ static const Codecs& Codec()
 {
     static const Codecs codecs;
     return codecs;
+}
+
+static std::wstring CodecProblem(const wchar_t* dll, DWORD error)
+{
+    std::wstring text = std::wstring(L"codec\\") + dll;
+    if (error) text += L": Windows error " + std::to_wstring(error);
+    else text += L": initialization failed";
+    return text;
 }
 
 // The XMP toolkit inside Exiv2 is not thread safe.
@@ -520,6 +548,7 @@ static FieldsPtr ScanForXmp(const std::vector<BYTE>& data, bool gif)
     static const struct { const char* open; const char* close; bool pi; } kinds[] = {
         { "<?xpacket begin=", "<?xpacket end=", true },
         { "<x:xmpmeta", "</x:xmpmeta>", false } };
+    FieldsPtr blank; // a valid packet without any displayed field
     for (const auto& k : kinds) {
         for (const char* a = find(from, k.open); a != end; a = find(a + 1, k.open)) {
             const char* b = find(a, k.close);
@@ -532,27 +561,42 @@ static FieldsPtr ScanForXmp(const std::vector<BYTE>& data, bool gif)
                 b += strlen(k.close);
             }
             FieldsPtr fields = ParsePacket(a, (size_t)(b - a));
-            if (fields && !fields->empty()) return fields;
+            if (!fields) continue;
+            if (!fields->empty()) return fields;
+            blank = fields;
         }
     }
-    return nullptr;
+    return blank;
 }
 
 static FieldsPtr ExtractFields(const std::vector<BYTE>& data, bool gif)
 {
-    if (!gif) {
+    const Codecs& c = Codec();
+    FieldsPtr fields;
+    if (!gif && c.exif) {
         char* found = nullptr;
         {
             const ExivLock lock;
-            found = Codec().exivXmp(data.data(), data.size());
+            found = c.exivXmp(data.data(), data.size());
         }
         if (found) {
-            std::unique_ptr<char, void (__cdecl*)(char*)> packet(found, Codec().exivFree);
-            if (FieldsPtr fields = ParsePacket(found, strlen(found))) return fields;
+            std::unique_ptr<char, void (__cdecl*)(char*)> packet(found, c.exivFree);
+            fields = ParsePacket(found, strlen(found));
         }
     }
-    FieldsPtr fields = ScanForXmp(data, gif);
-    return fields ? fields : std::make_shared<Fields>();
+    if (!fields || fields->empty()) {
+        FieldsPtr scanned = ScanForXmp(data, gif);
+        if (scanned && (!fields || !scanned->empty())) fields = scanned;
+    }
+    auto out = std::make_shared<Fields>();
+    if (fields) *out = *fields;
+    if (out->empty())
+        out->push_back({ L"XMP", fields ? L"packet found, but no displayed fields"
+                                        : L"no readable packet found" });
+    if (!c.exif)
+        out->push_back({ L"Codec", CodecProblem(L"exiv2.dll", c.exifError) +
+                                   L" (raw packet scan only)" });
+    return out;
 }
 
 // ================================================================ XMP worker and cache
@@ -599,7 +643,7 @@ class XmpService {
             FieldsPtr fields;
             try {
                 if (!cached) {
-                    if (!Codec().xml || !Codec().exif) {
+                    if (!Codec().xml) {
                         result = kXmpNoCodec;
                     } else {
                         fields = ExtractFields(*job.data, job.gif);
@@ -749,33 +793,44 @@ static void Orient(Image& img, int o)
 
 static bool DecodeStill(const std::vector<BYTE>& data, Image& img)
 {
-    static const bool started = [] {
-        ULONG_PTR token = 0;
-        Gdiplus::GdiplusStartupInput input;
-        return Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok;
-    }();
-    if (!started) return false;
-    ComPtr<IStream> stream(SHCreateMemStream(data.data(), (UINT)data.size()));
-    if (!stream) return false;
+    static const GUID factoryClsid = // CLSID_WICImagingFactory1
+        { 0xcacaf262, 0x9370, 0x4615, { 0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a } };
+    IWICImagingFactory* rawFactory = nullptr;
+    if (FAILED(CoCreateInstance(factoryClsid, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&rawFactory))))
+        return false;
+    ComPtr<IWICImagingFactory> factory(rawFactory);
 
-    Gdiplus::Bitmap bitmap(stream.get(), FALSE);
-    if (bitmap.GetLastStatus() != Gdiplus::Ok) return false;
-    const UINT w = bitmap.GetWidth(), h = bitmap.GetHeight();
+    IWICStream* rawStream = nullptr;
+    if (FAILED(factory->CreateStream(&rawStream))) return false;
+    ComPtr<IWICStream> stream(rawStream);
+    if (FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(data.data()),
+                                            (DWORD)data.size())))
+        return false;
+
+    IWICBitmapDecoder* rawDecoder = nullptr;
+    if (FAILED(factory->CreateDecoderFromStream(stream.get(), nullptr,
+            WICDecodeMetadataCacheOnDemand, &rawDecoder)))
+        return false;
+    ComPtr<IWICBitmapDecoder> decoder(rawDecoder);
+    IWICBitmapFrameDecode* rawFrame = nullptr;
+    if (FAILED(decoder->GetFrame(0, &rawFrame))) return false;
+    ComPtr<IWICBitmapFrameDecode> frame(rawFrame);
+
+    IWICFormatConverter* rawConverter = nullptr;
+    if (FAILED(factory->CreateFormatConverter(&rawConverter))) return false;
+    ComPtr<IWICFormatConverter> converter(rawConverter);
+    if (FAILED(converter->Initialize(frame.get(), GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
+        return false;
+
+    UINT w = 0, h = 0;
+    if (FAILED(converter->GetSize(&w, &h))) return false;
     if (!w || !h || (long long)w > kMaxPixels / h) return false;
     img.pixels.resize((size_t)w * h * 4);
-
-    const Gdiplus::Rect all(0, 0, (INT)w, (INT)h);
-    Gdiplus::BitmapData bits{};
-    bits.Width = w;
-    bits.Height = h;
-    bits.Stride = (INT)(w * 4);
-    bits.PixelFormat = PixelFormat32bppARGB;
-    bits.Scan0 = img.pixels.data();
-    if (bitmap.LockBits(&all, Gdiplus::ImageLockModeRead |
-                        Gdiplus::ImageLockModeUserInputBuf,
-                        PixelFormat32bppARGB, &bits) != Gdiplus::Ok)
+    if (FAILED(converter->CopyPixels(nullptr, w * 4, (UINT)img.pixels.size(),
+                                     img.pixels.data())))
         return false;
-    bitmap.UnlockBits(&bits);
     img.width = (int)w;
     img.height = (int)h;
 
@@ -1263,6 +1318,7 @@ struct Viewer {
     std::vector<BYTE> overlay; // premultiplied BGRA
     SIZE overlaySize = {};
     bool uiDirty = true;
+    bool showOverlay = true;
 
     uint32_t generation = NextToken();
     bool pending = false, flushing = false;
@@ -1485,7 +1541,9 @@ static void UpdateOverlay(HWND hwnd, Viewer* v)
     v->overlay.clear();
     v->overlaySize = {};
     v->uiDirty = true;
-    if (!v->fields || v->fields->empty() || IsRectEmpty(&v->view)) return;
+    if (!v->showOverlay || !v->fields || v->fields->empty() ||
+        IsRectEmpty(&v->view))
+        return;
     RECT client = {};
     GetClientRect(hwnd, &client);
     if (IsRectEmpty(&client)) return;
@@ -1597,7 +1655,7 @@ static void Render(HWND hwnd, Viewer* v)
         if (!zooming && !v->overlay.empty()) { // hidden while zooming
             if (v->uiDirty) {
                 s.UploadUi(v->overlay.data(), v->overlaySize);
-                v->uiDirty = false;
+                v->uiDirty = !s.ui;
             }
             if (s.ui) s.DrawUi();
         }
@@ -1812,12 +1870,34 @@ static int NavigationDirection(WPARAM key)
     return 0;
 }
 
+static void RefreshOverlay(HWND hwnd, Viewer* v)
+{
+    try {
+        UpdateOverlay(hwnd, v);
+    } catch (...) {
+        v->overlay.clear();
+        v->overlaySize = {};
+    }
+    v->unclipped = true; // clip again after the next successful paint
+    ClipFrame(hwnd, v);
+    Repaint(hwnd);
+    UpdateWindow(hwnd);
+}
+
 static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key, LPARAM flags, DWORD time)
 {
     if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0) return false;
     if (key == VK_ESCAPE) {
         if (!v->zooming) return false;
         EndZoom(hwnd, v);
+        return true;
+    }
+    if (key == 'I') {
+        if (v->shown.pixels.empty()) return false;
+        if (!(flags & (1L << 30))) { // ignore auto-repeat
+            v->showOverlay = !v->showOverlay;
+            RefreshOverlay(hwnd, v);
+        }
         return true;
     }
     const int dir = NavigationDirection(key);
@@ -1860,7 +1940,8 @@ static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
 {
     MSG* m = reinterpret_cast<MSG*>(lp);
     if (code == HC_ACTION && wp == PM_REMOVE && m->message == WM_KEYDOWN &&
-        (NavigationDirection(m->wParam) || m->wParam == VK_ESCAPE)) {
+        (NavigationDirection(m->wParam) || m->wParam == VK_ESCAPE ||
+         m->wParam == 'I')) {
         const HWND viewer = ViewerFor(m->hwnd);
         Viewer* v = ViewerData(viewer);
         if (v && !v->flushing &&
@@ -1996,18 +2077,24 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (!v->xmpToken || (uint32_t)wp != v->xmpToken) return 0; // stale
         v->xmpToken = 0;
         try {
-            if (lp == kXmpNoCodec)
+            if (lp == kXmpNoCodec) {
+                const Codecs& c = Codec();
+                auto notes = std::make_shared<Fields>();
+                notes->push_back({ L"XMP", CodecProblem(L"libexpat.dll", c.xmlError) });
+                if (!c.exif)
+                    notes->push_back({ L"Codec",
+                                       CodecProblem(L"exiv2.dll", c.exifError) });
+                v->fields = notes;
+            } else if (lp == kXmpOk) {
+                v->fields = Xmp().Find(v->key);
+            } else {
                 v->fields = std::make_shared<Fields>(Fields{
-                    { L"XMP", L"could not load codec\\exiv2.dll and codec\\libexpat.dll" } });
-            else
-                v->fields = lp == kXmpOk ? Xmp().Find(v->key) : nullptr;
-            UpdateOverlay(hwnd, v);
-            ClipFrame(hwnd, v);
+                    { L"XMP", L"extraction failed" } });
+            }
         } catch (...) {
-            v->overlay.clear();
-            v->overlaySize = {};
+            v->fields.reset();
         }
-        Repaint(hwnd);
+        RefreshOverlay(hwnd, v);
         return 0;
 
     case DVPLUGINMSG_RESIZE:
@@ -2102,7 +2189,7 @@ PLUGIN_EXPORT BOOL DVP_IdentifyW(LPVIEWERPLUGININFOW info)
     info->dwVersionHigh = MAKELONG(0, 1);
     info->dwVersionLow = 0;
     static wchar_t extensions[] =
-        L".jpg;.jpeg;.jpe;.jfif;.png;.bmp;.dib;.gif;.tif;.tiff;"
+        L".jpg;.jpeg;.jpe;.jfif;.png;.bmp;.dib;.gif;.tif;.tiff;.webp;.jxl;.avif;"
         L".mp4;.mov;.mkv;.avi;.wmv";
     info->lpszHandleExts = extensions;
     if (info->lpszName && info->cchNameMax)
