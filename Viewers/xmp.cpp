@@ -511,7 +511,7 @@ struct XmpLayout { // 96-DPI units, fractional so physical pixels round-trip exa
 struct XmpGeometry { int x, y, w, h, divider; }; // physical pixels, screen x/y
 enum { kZoneNone, kZoneMove, kZoneLeft, kZoneRight, kZoneDivider };
 static const int kMinWidth = 120, kMinColumn = 24; // 96-DPI units
-static const int kEdgeGrip = 6, kDividerGrip = 5, kHalfGap = 4;
+static const int kEdgeGrip = 6;
 
 static int XmpPx(double units, UINT dpi) { return (int)lround(units * dpi / 96.0); }
 
@@ -567,12 +567,6 @@ static XmpLayout CurrentLayout()
     Lock lock(s.mutex.cs);
     return s.layout;
 }
-
-static const char kXmpDefaults[] =
-    "# XMP Overlay: one tag per line. Lines starting with # or ; are comments.\r\n"
-    "Xmp.dc.Creator\r\nXmp.Iptc4xmpCore.CreatorContactInfo\r\n"
-    "Xmp.iptcExt.CreatorIdentifier\r\nXmp.dc.Date\r\nXmp.dc.Language\r\n"
-    "Xmp.dc.Source\r\nXmp.dc.Subject\r\nXmp.dc.Title\r\nXmp.dc.Type\r\n";
 
 static bool XmpReadText(const wchar_t* path, std::string& text)
 {
@@ -632,7 +626,7 @@ static void SaveXmpLayout(const XmpLayout& layout)
     std::string text;
     if (!XmpReadText(s.file.c_str(), text)) {
         if (GetLastError() != ERROR_FILE_NOT_FOUND) return; // never clobber
-        text = kXmpDefaults;
+        text.clear(); // new file: only @Pos, @Size, @Divider
     }
     if (text.compare(0, 2, "\xFF\xFE") == 0 || text.compare(0, 2, "\xFE\xFF") == 0)
         return; // UTF-16 is not supported
@@ -721,16 +715,7 @@ static void XmpReload(XmpStore& store)
 
     XmpLayoutStore& shared = GetLayoutStore();
     Lock layoutLock(shared.mutex.cs); // no save can slip in while reading
-    if (!stamp) { // neither exists: create one beside the DLL
-        const HANDLE f = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr,
-                                     CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (f != INVALID_HANDLE_VALUE) {
-            XmpWriteHandle(f, kXmpDefaults);
-            CloseHandle(f);
-            stamp = XmpStamp(file);
-        }
-    }
-    std::string text = kXmpDefaults;
+    std::string text; // stays empty if missing or unreadable
     if (stamp) {
         const Bytes bytes = ReadFileBytes(file.c_str());
         text = bytes ? std::string(bytes->begin(), bytes->end()) : std::string();
@@ -1279,20 +1264,22 @@ static bool PrimaryDown() // GetAsyncKeyState reports physical buttons
 
 static int HitZoneAt(const Overlay& o, POINT p)
 {
+    const XmpDpiScope aware; // physical pixels
     RECT r = {};
     if (!IsWindowVisible(o.window) || !GetWindowRect(o.window, &r) || !PtInRect(&r, p))
         return kZoneNone;
     if (KeyDown(VK_MENU)) return kZoneMove;
     const int x = p.x - r.left;
-    const int edge = XmpPx(kEdgeGrip, o.dpi), grip = XmpPx(kDividerGrip, o.dpi);
+    const int edge = XmpPx(kEdgeGrip, o.dpi);
     if (x < edge) return kZoneLeft;
     if (x >= (r.right - r.left) - edge) return kZoneRight;
-    if (x >= o.shown.divider - grip && x <= o.shown.divider + grip) return kZoneDivider;
+    if (x >= o.shown.divider - 1 && x <= o.shown.divider + 1) return kZoneDivider;
     return kZoneNone;
 }
 
 static int HitZone(const Overlay& o)
 {
+    const XmpDpiScope aware; // physical pixels
     POINT p = {};
     return GetCursorPos(&p) ? HitZoneAt(o, p) : kZoneNone;
 }
@@ -1306,8 +1293,8 @@ static void BeginDrag(Overlay& o, int zone, POINT at)
 {
     const XmpDpiScope aware;
     o.anchor = at;
-    o.start = ResolveGeometry(o.viewer, CurrentLayout());
-    if (zone == kZoneMove) o.start.y = o.shown.y; // no dead travel after a bottom clamp
+    o.start = o.shown;    // exact on-screen pixels
+    o.start.h = o.budget; // height limit, not the fitted height
     o.live = o.start;
     o.dragDpi = XmpDpi(o.viewer);
     o.drag = zone;
@@ -1349,8 +1336,8 @@ static void EndDrag(Overlay& o)
 
 static bool Render(Overlay& o, const XmpGeometry& g, const RECT& mon, UINT dpi)
 {
-    const int width = g.w, halfGap = XmpPx(kHalfGap, dpi);
-    const int label = g.divider - halfGap, valueX = g.divider + halfGap;
+    const int width = g.w;
+    const int label = g.divider - 1, valueX = g.divider + 2;
     if (width <= valueX || label <= 0 || g.h <= 0) return false;
 
     NONCLIENTMETRICSW ncm = {};
@@ -1565,6 +1552,7 @@ static void PollMouse(Overlay& o)
 
 static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    const XmpDpiScope aware; // physical pixels
     Overlay* o = reinterpret_cast<Overlay*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (msg == WM_NCHITTEST)
         return o && (o->drag || HitZone(*o)) ? HTCLIENT : HTTRANSPARENT;
