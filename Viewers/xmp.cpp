@@ -45,7 +45,6 @@ struct GlobalMutex {
 };
 
 static bool IsZip(const wchar_t* p) { return lstrcmpiW(PathFindExtensionW(p), L".zip") == 0; }
-static bool IsPdf(const wchar_t* p) { return lstrcmpiW(PathFindExtensionW(p), L".pdf") == 0; }
 
 static HANDLE OpenShared(const wchar_t* path, DWORD flags)
 {
@@ -61,282 +60,237 @@ static void Bind(HMODULE dll, T& fn, const char* name)
              : nullptr;
 }
 
-static HMODULE LoadExiv2()
+// ================================================================ Metadata (exiftool.exe)
+// XMP-EXIFTOOL-PATCH
+
+struct ExifTag { std::string group, name, value; };
+typedef std::vector<ExifTag> ExifTags;
+
+static std::wstring CodecPath(const wchar_t* file)
 {
     wchar_t module[32768] = {};
     GetModuleFileNameW(g_module, module, 32768);
     std::wstring path = module;
     path.erase(path.find_last_of(L"\\/") + 1);
-    path += L"codec\\exiv2.dll";
-    return LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    return path + L"codec\\" + file;
 }
 
-// ================================================================ XMP (exiv2.dll)
-// Runtime bridge to the MSVC x64 build of Exiv2 0.28.x. No headers or import libraries.
+// One "exiftool -stay_open True -@ -" process. Callers serialize access.
+class ExifToolBridge {
+    HANDLE process = nullptr, job = nullptr;
+    HANDLE in = nullptr, out = nullptr, err = nullptr; // parent ends
+    bool answered = false;
 
-#ifndef __x86_64__
-#error The exiv2 bridge supports x64 MinGW only.
-#endif
-
-// Calls fn(arg). Returns 0 if any exception escapes it. MinGW's catch(...) cannot
-// handle MSVC exceptions, so this uses a Windows SEH scope table directly.
-extern "C" int XvGuard(void (*fn)(void*), void* arg);
-asm(".text\n"
-    ".p2align 4\n"
-    ".globl XvGuard\n"
-    ".def XvGuard; .scl 2; .type 32; .endef\n"
-    ".seh_proc XvGuard\n"
-    "XvGuard:\n"
-    "  subq $40, %rsp\n"
-    "  .seh_stackalloc 40\n"
-    "  .seh_endprologue\n"
-    ".Lxv_try:\n"
-    "  movq %rcx, %rax\n"
-    "  movq %rdx, %rcx\n"
-    "  call *%rax\n"
-    "  nop\n"
-    ".Lxv_end:\n"
-    "  movl $1, %eax\n"
-    "  addq $40, %rsp\n"
-    "  ret\n"
-    ".Lxv_fail:\n"
-    "  xorl %eax, %eax\n"
-    "  addq $40, %rsp\n"
-    "  ret\n"
-    "  .seh_handler __C_specific_handler, @except\n"
-    "  .seh_handlerdata\n"
-    "  .long 1\n"
-    "  .rva .Lxv_try, .Lxv_end\n"
-    "  .long 1\n"
-    "  .rva .Lxv_fail\n"
-    "  .text\n"
-    "  .seh_endproc\n");
-
-// MSVC release-mode std::string.
-struct XvString {
-    union { char buf[16]; char* ptr; };
-    size_t size, cap;
-};
-static_assert(sizeof(XvString) == 32, "MSVC std::string ABI");
-
-struct XvCall {
-    void* fn;
-    void* self;
-    XvString* text;
-    const uint8_t* data;
-    size_t size;
-    void* result;
-    unsigned version;
-};
-
-// Thunks hold no objects with destructors, so unwinding through them is harmless.
-static void XvVersion(void* p)
-{
-    XvCall& c = *static_cast<XvCall*>(p);
-    c.version = reinterpret_cast<unsigned (*)()>(c.fn)();
-}
-static void XvOpen(void* p) // static function returning unique_ptr: hidden result first
-{
-    XvCall& c = *static_cast<XvCall*>(p);
-    typedef void* (*Fn)(void**, const uint8_t*, size_t);
-    reinterpret_cast<Fn>(c.fn)(&c.result, c.data, c.size);
-}
-static void XvReadMetadata(void* p) // Image vtable: 0 destructor, 1 print, 2 read
-{
-    XvCall& c = *static_cast<XvCall*>(p);
-    void** table = *static_cast<void***>(c.self);
-    reinterpret_cast<void (*)(void*)>(table[2])(c.self);
-}
-static void XvDestroy(void* p) // MSVC deleting destructor, inside the DLL's heap
-{
-    XvCall& c = *static_cast<XvCall*>(p);
-    void** table = *static_cast<void***>(c.self);
-    reinterpret_cast<void (*)(void*, unsigned)>(table[0])(c.self, 1);
-}
-static void XvGetXmp(void* p)
-{
-    XvCall& c = *static_cast<XvCall*>(p);
-    c.result = reinterpret_cast<void* (*)(void*)>(c.fn)(c.self);
-}
-static void XvGetText(void* p) // member returning std::string: this, then result
-{
-    XvCall& c = *static_cast<XvCall*>(p);
-    reinterpret_cast<void (*)(void*, XvString*)>(c.fn)(c.self, c.text);
-}
-
-typedef std::vector<std::pair<std::string, std::string>> XvPairs; // key, value (UTF-8)
-
-class Exiv2Api {
-    void* open = nullptr;
-    void* xmpData = nullptr;
-    void* key = nullptr;
-    void* toString = nullptr;
-    void (*release)(void*) = nullptr;
-
-    // Finds the one export with this decorated-name prefix and suffix.
-    static void* Find(HMODULE dll, const char* prefix, const char* suffix)
+    static void Close(HANDLE& h)
     {
-        const BYTE* base = reinterpret_cast<const BYTE*>(dll);
-        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-        const IMAGE_DATA_DIRECTORY& dir =
-            nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-        if (!dir.VirtualAddress) return nullptr;
-        const auto* exports =
-            reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + dir.VirtualAddress);
-        const DWORD* names =
-            reinterpret_cast<const DWORD*>(base + exports->AddressOfNames);
-        const size_t head = strlen(prefix), tail = strlen(suffix);
-        const char* found = nullptr;
-        for (DWORD i = 0; i < exports->NumberOfNames; ++i) {
-            const char* name = reinterpret_cast<const char*>(base + names[i]);
-            const size_t n = strlen(name);
-            if (n < head + tail || strncmp(name, prefix, head) ||
-                strcmp(name + n - tail, suffix))
-                continue;
-            if (found) return nullptr; // ambiguous
-            found = name;
-        }
-        return found ? reinterpret_cast<void*>(GetProcAddress(dll, found)) : nullptr;
+        if (h) CloseHandle(h);
+        h = nullptr;
     }
 
-    std::string Text(void* fn, void* datum) const
+    bool Running() const
     {
-        XvString s = {};
-        XvCall c = {};
-        c.fn = fn;
-        c.self = datum;
-        c.text = &s;
-        if (!XvGuard(XvGetText, &c)) return std::string();
-        char* heap = s.cap > 15 ? s.ptr : nullptr;
-        std::string result(heap ? heap : s.buf, s.size);
-        if (heap) { // MSVC over-aligns blocks of 4096 bytes or more
-            if (s.cap + 1 >= 4096) heap = reinterpret_cast<char**>(heap)[-1];
-            release(heap);
+        return process && WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+    }
+
+    static bool Drain(HANDLE pipe, std::string& into)
+    {
+        DWORD ready = 0, got = 0;
+        if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &ready, nullptr)) return false;
+        if (!ready) return true;
+        char chunk[4096];
+        if (!ReadFile(pipe, chunk, std::min<DWORD>(ready, sizeof(chunk)), &got, nullptr))
+            return false;
+        into.append(chunk, got);
+        return true;
+    }
+
+    bool Spawn(HANDLE childIn, HANDLE childOut, HANDLE childErr)
+    {
+        // ExifTool does not exit when stdin closes, so tie its lifetime to a job.
+        job = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation,
+                                             &limits, sizeof(limits)))
+            return false;
+
+        // Only these three handles are inherited.
+        SIZE_T bytes = 0;
+        InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
+        std::vector<BYTE> buffer(bytes);
+        const auto list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(buffer.data());
+        if (!InitializeProcThreadAttributeList(list, 1, 0, &bytes)) return false;
+        HANDLE inherit[3] = { childIn, childOut, childErr };
+        PROCESS_INFORMATION pi = {};
+        BOOL created = FALSE;
+        if (UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                      inherit, sizeof(inherit), nullptr, nullptr)) {
+            STARTUPINFOEXW si = {};
+            si.StartupInfo.cb = sizeof(si);
+            si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            si.StartupInfo.hStdInput = childIn;
+            si.StartupInfo.hStdOutput = childOut;
+            si.StartupInfo.hStdError = childErr;
+            si.lpAttributeList = list;
+            const std::wstring exe = Path();
+            std::wstring command = L"\"" + exe + L"\" -stay_open True -@ -";
+            created = CreateProcessW(exe.c_str(), &command[0], nullptr, nullptr, TRUE,
+                                     CREATE_NO_WINDOW | CREATE_SUSPENDED |
+                                         EXTENDED_STARTUPINFO_PRESENT,
+                                     nullptr, nullptr, &si.StartupInfo, &pi);
         }
-        return result;
+        DeleteProcThreadAttributeList(list);
+        if (!created) return false;
+        process = pi.hProcess;
+        const bool ok = AssignProcessToJobObject(job, process) &&
+                        ResumeThread(pi.hThread) != (DWORD)-1;
+        if (!ok) TerminateProcess(process, 1);
+        CloseHandle(pi.hThread);
+        return ok;
     }
 
 public:
-    bool ok = false;
+    ExifToolBridge() = default;
+    ExifToolBridge(const ExifToolBridge&) = delete;
+    ExifToolBridge& operator=(const ExifToolBridge&) = delete;
+    ~ExifToolBridge() { Stop(); }
 
-    Exiv2Api()
+    static std::wstring Path() { return CodecPath(L"exiftool.exe"); }
+    static bool Installed()
     {
-        const HMODULE dll = LoadExiv2();
-        if (!dll) return;
-        XvCall version = {};
-        version.fn = Find(dll, "?versionNumber@Exiv2@@YA", "XZ");
-        if (!version.fn || !XvGuard(XvVersion, &version) ||
-            (version.version >> 8) != 0x001C) // 0.28.x only
-            return;
-        open = Find(dll, "?open@ImageFactory@Exiv2@@SA", "PEBE_K@Z");
-        xmpData = Find(dll, "?xmpData@Image@Exiv2@@UEAA", "XZ");
-        key = Find(dll, "?key@Xmpdatum@Exiv2@@UEBA", "XZ");
-        toString = Find(dll, "?toString@Xmpdatum@Exiv2@@UEBA", "XZ");
-        Bind(GetModuleHandleW(L"ucrtbase.dll"), release, "free");
-        ok = open && xmpData && key && toString && release;
+        return GetFileAttributesW(Path().c_str()) != INVALID_FILE_ATTRIBUTES;
+    }
+    bool Answered() const { return answered; }
+
+    void Stop()
+    {
+        if (job) TerminateJobObject(job, 0);
+        if (process) WaitForSingleObject(process, 2000);
+        Close(in);
+        Close(out);
+        Close(err);
+        Close(process);
+        Close(job);
     }
 
-    // Parses an image or XMP packet held in memory.
-    bool Read(const uint8_t* data, size_t size, XvPairs& out) const
+    // Starts the process if it was never started or has exited.
+    bool Ensure()
     {
-        if (!ok || !data || !size) return false;
-        XvCall c = {};
-        c.fn = open;
-        c.data = data;
-        c.size = size;
-        if (!XvGuard(XvOpen, &c) || !c.result) return false;
+        if (Running()) return true;
+        Stop();
+        answered = false;
+        SECURITY_ATTRIBUTES sa = { sizeof(sa), nullptr, TRUE };
+        HANDLE childIn = nullptr, childOut = nullptr, childErr = nullptr;
+        const bool ok =
+            CreatePipe(&childIn, &in, &sa, 65536) &&
+            CreatePipe(&out, &childOut, &sa, 65536) &&
+            CreatePipe(&err, &childErr, &sa, 65536) &&
+            SetHandleInformation(in, HANDLE_FLAG_INHERIT, 0) &&
+            SetHandleInformation(out, HANDLE_FLAG_INHERIT, 0) &&
+            SetHandleInformation(err, HANDLE_FLAG_INHERIT, 0) &&
+            Spawn(childIn, childOut, childErr);
+        Close(childIn);
+        Close(childOut);
+        Close(childErr);
+        if (!ok) Stop();
+        return ok;
+    }
 
-        struct Owner {
-            XvCall call;
-            ~Owner() { XvGuard(XvDestroy, &call); }
-        } image = { {} };
-        image.call.self = c.result;
-        if (!XvGuard(XvReadMetadata, &image.call)) return false;
-
-        XvCall x = {};
-        x.fn = xmpData;
-        x.self = image.call.self;
-        if (!XvGuard(XvGetXmp, &x) || !x.result) return false;
-
-        // XmpData starts with std::vector<Xmpdatum>; Xmpdatum is {vtable, pimpl}.
-        struct Range { BYTE* first; BYTE* last; BYTE* end; };
-        const Range r = *static_cast<const Range*>(x.result);
-        const size_t stride = 2 * sizeof(void*);
-        if ((size_t)(r.last - r.first) % stride) return false;
-        for (BYTE* p = r.first; p != r.last; p += stride) {
-            if (*reinterpret_cast<void**>(p) != *reinterpret_cast<void**>(r.first))
-                return false; // layout is not what was expected
-            std::string name = Text(key, p);
-            if (!name.empty()) out.emplace_back(std::move(name), Text(toString, p));
+    // Sends one command and collects stdout up to the {ready} line.
+    bool Execute(const std::string& args, std::string& reply)
+    {
+        reply.clear();
+        const std::string command = args + "-execute\n";
+        DWORD put = 0;
+        if (!WriteFile(in, command.data(), (DWORD)command.size(), &put, nullptr) ||
+            put != command.size()) {
+            Stop();
+            return false;
         }
-        return true;
+        std::string errors;
+        size_t line = 0;
+        const ULONGLONG deadline = GetTickCount64() + 15000;
+        for (;;) {
+            const size_t before = reply.size() + errors.size();
+            const bool open = Drain(out, reply);
+            Drain(err, errors); // a full stderr pipe would stall ExifTool
+            for (size_t nl; (nl = reply.find('\n', line)) != std::string::npos;
+                 line = nl + 1) {
+                size_t n = nl - line;
+                if (n && reply[nl - 1] == '\r') --n;
+                if (reply.compare(line, n, "{ready}") != 0) continue;
+                reply.erase(line);
+                Drain(err, errors);
+                if (!errors.empty()) OutputDebugStringA(errors.c_str());
+                answered = true;
+                return true;
+            }
+            if (!open || reply.size() > 16u * 1024 * 1024 || GetTickCount64() > deadline)
+                break;
+            if (reply.size() + errors.size() == before) {
+                if (!Running()) break;
+                Sleep(1);
+            }
+            if (errors.size() > 65536) errors.clear();
+        }
+        Stop();
+        return false;
     }
 };
 
-static const Exiv2Api& GetExiv2()
+static std::string XmpUnescape(const std::string& s) // reverses -ec
 {
-    static Exiv2Api api;
-    return api;
-}
-
-// ---- Raw packet search, for containers Exiv2 does not parse
-
-struct XvScan {
-    const uint8_t* data;
-    size_t from, to;
-    bool pdf;
-    size_t begin, length;
-    bool marked;
-};
-
-static void XvScanPackets(void* p) // guarded: mapped files can raise in-page errors
-{
-    XvScan& s = *static_cast<XvScan*>(p);
-    static const char open[] = "<x:xmpmeta", close[] = "</x:xmpmeta>", mark[] = "/Metadata";
-    const uint8_t* const end = s.data + s.to;
-    for (const uint8_t* at = s.data + s.from; at < end;) {
-        const uint8_t* a = std::search(at, end, open, open + 10);
-        if (a == end) return;
-        const uint8_t* b = std::search(a, end, close, close + 12);
-        if (b == end) return;
-        b += 12;
-        const uint8_t* before = a - std::min<size_t>(512, a - s.data);
-        const bool marked = s.pdf && std::search(before, a, mark, mark + 9) != a;
-        // PDF: the newest metadata stream wins. Others: the first packet.
-        if ((size_t)(b - a) <= 4u * 1024 * 1024 && (marked || !s.marked)) {
-            s.begin = a - s.data;
-            s.length = b - a;
-            s.marked = marked;
-            if (!s.pdf) return;
+    const auto hex = [](char c) {
+        return c >= '0' && c <= '9' ? c - '0'
+             : c >= 'a' && c <= 'f' ? c - 'a' + 10
+             : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+    };
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] != '\\' || i + 1 == s.size()) {
+            out += s[i];
+            continue;
         }
-        at = b;
+        const char c = s[++i];
+        if (c == 'n') out += '\n';
+        else if (c == 'r') out += '\r';
+        else if (c == 't') out += '\t';
+        else if (c == 'x' && i + 2 < s.size() && hex(s[i + 1]) >= 0 && hex(s[i + 2]) >= 0) {
+            out += (char)(hex(s[i + 1]) * 16 + hex(s[i + 2]));
+            i += 2;
+        } else out += c;
     }
+    return out;
 }
 
-struct XvCopy { void* to; const void* from; size_t size; };
-static void XvCopyBytes(void* p)
+// Lines look like "[XMP:XMP-dc]   Title        : value".
+static ExifTags ParseReply(const std::string& reply)
 {
-    XvCopy& c = *static_cast<XvCopy*>(p);
-    memcpy(c.to, c.from, c.size);
-}
-
-// Searches the head and tail only, so large videos do not stall the window.
-static std::string FindPacket(const uint8_t* data, size_t size, bool pdf)
-{
-    const size_t window = (pdf ? 32u : 8u) * 1024 * 1024;
-    XvScan s = { data, 0, std::min(size, window * (pdf && size <= 2 * window ? 2 : 1)),
-                 pdf, 0, 0, false };
-    if (!XvGuard(XvScanPackets, &s)) return std::string();
-    if (s.to < size && (pdf || !s.length)) {
-        s.from = std::max(s.to, size - std::min(size, window));
-        s.to = size;
-        if (!XvGuard(XvScanPackets, &s)) return std::string();
+    ExifTags tags;
+    for (size_t p = 0; p < reply.size();) {
+        size_t end = reply.find('\n', p);
+        if (end == std::string::npos) end = reply.size();
+        std::string line = reply.substr(p, end - p);
+        p = end + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t close = line.find(']');
+        if (line.empty() || line[0] != '[' || close == std::string::npos) continue;
+        const size_t a = line.find_first_not_of(' ', close + 1);
+        if (a == std::string::npos) continue;
+        const size_t b = line.find_first_of(" :", a);
+        if (b == std::string::npos) continue;
+        size_t colon = line.find(':', b);
+        if (colon == std::string::npos) continue;
+        if (++colon < line.size() && line[colon] == ' ') ++colon;
+        const ExifTag tag = { line.substr(1, close - 1), line.substr(a, b - a),
+                              XmpUnescape(line.substr(colon)) };
+        // Overlapping requests can print the same tag twice.
+        const bool seen = std::any_of(tags.begin(), tags.end(), [&](const ExifTag& t) {
+            return t.group == tag.group && t.name == tag.name && t.value == tag.value;
+        });
+        if (!seen) tags.push_back(tag);
     }
-    std::string packet(s.length, ' ');
-    XvCopy copy = { &packet[0], data + s.begin, s.length };
-    if (!s.length || !XvGuard(XvCopyBytes, &copy)) return std::string();
-    return packet;
+    return tags;
 }
 
 // ---- Field selection
@@ -361,12 +315,6 @@ static void XmpReplace(std::string& s, const char* from, const char* to)
 
 static std::string XmpClean(std::string v)
 {
-    if (v.compare(0, 6, "lang=\"") == 0) { // LangAlt: keep the default (first) text
-        const size_t p = v.find("\" ", 6);
-        if (p != std::string::npos) v.erase(0, p + 2);
-        const size_t next = v.find(", lang=\"");
-        if (next != std::string::npos) v.erase(next);
-    }
     XmpReplace(v, "<br>", "\n");
     XmpReplace(v, "\r\n", "\n");
     XmpReplace(v, "\r", "\n");
@@ -383,79 +331,192 @@ static std::string XmpClean(std::string v)
     return v;
 }
 
-static std::string XmpLeaf(const std::string& key)
+// One line of the .txt file.
+struct XmpRequest {
+    std::string group;              // empty: any group
+    std::vector<std::string> names; // usually one
+    std::string title, label;       // leaf as written; optional override
+    bool wild = false;
+};
+
+static std::string XmpTrim(const std::string& s)
 {
-    const size_t slash = key.rfind('/');
-    size_t p = slash == std::string::npos ? key.rfind('.') : key.find(':', slash);
-    if (p == std::string::npos) p = slash;
-    std::string leaf = key.substr(p + 1);
-    if (!leaf.empty() && leaf.back() == ']') leaf.erase(leaf.rfind('['));
-    return leaf;
+    const size_t a = s.find_first_not_of(" \t\r");
+    if (a == std::string::npos) return std::string();
+    return s.substr(a, s.find_last_not_of(" \t\r") - a + 1);
 }
 
-static XmpList XmpSelect(const XvPairs& raw, const std::vector<std::string>& wanted,
+static std::vector<std::string> XmpSplit(const std::string& s, char by)
+{
+    std::vector<std::string> parts;
+    for (size_t p = 0;;) {
+        const size_t end = s.find(by, p);
+        parts.push_back(s.substr(p, end - p));
+        if (end == std::string::npos) return parts;
+        p = end + 1;
+    }
+}
+
+// Rejects anything that could turn a tag argument into a write or an option.
+static bool XmpSafe(const std::string& s, const char* extra)
+{
+    for (const char c : s)
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-' || strchr(extra, c)))
+            return false;
+    return true;
+}
+
+static XmpRequest XmpParseRequest(const std::string& line)
+{
+    XmpRequest r;
+    const size_t eq = line.find('=');
+    const std::string key = XmpTrim(line.substr(0, eq));
+    if (eq != std::string::npos) r.label = XmpTrim(line.substr(eq + 1));
+    r.title = key;
+    std::string group, name;
+
+    if (StrCmpNIA(key.c_str(), "Xmp.", 4) == 0) { // legacy exiv2 key
+        const size_t dot = key.find('.', 4);
+        if (dot == std::string::npos) return r;
+        std::string ns = key.substr(4, dot - 4);
+        if (lstrcmpiA(ns.c_str(), "iptc") == 0) ns = "iptcCore";
+        if (lstrcmpiA(ns.c_str(), "MicrosoftPhoto") == 0) ns = "microsoft";
+        group = "XMP-" + ns;
+        std::string leaf;
+        for (std::string part : XmpSplit(key.substr(dot + 1), '/')) {
+            part = part.substr(0, part.find('['));
+            const size_t colon = part.find(':');
+            if (colon != std::string::npos) part.erase(0, colon + 1);
+            leaf = part;
+            name += part; // ExifTool's flattened struct naming
+        }
+        r.title = leaf;
+        static const char* const contact[][2] = {
+            { "CiAdrExtadr", "CreatorAddress" },     { "CiAdrCity", "CreatorCity" },
+            { "CiAdrRegion", "CreatorRegion" },      { "CiAdrPcode", "CreatorPostalCode" },
+            { "CiAdrCtry", "CreatorCountry" },       { "CiTelWork", "CreatorWorkTelephone" },
+            { "CiEmailWork", "CreatorWorkEmail" },   { "CiUrlWork", "CreatorWorkURL" } };
+        for (const auto& c : contact) {
+            if (lstrcmpiA(leaf.c_str(), c[0]) == 0) name = r.title = c[1];
+            if (lstrcmpiA(name.c_str(), "CreatorContactInfo") == 0)
+                r.names.push_back(c[1]);
+        }
+    } else {
+        const size_t colon = key.rfind(':');
+        if (colon != std::string::npos) group = key.substr(0, colon);
+        name = r.title = key.substr(colon == std::string::npos ? 0 : colon + 1);
+    }
+    if (key.empty() || key[0] == '-' || name.empty() ||
+        !XmpSafe(group, ":*") || !XmpSafe(name, "*?#")) {
+        r.names.clear();
+        return r;
+    }
+    r.group = group;
+    if (r.names.empty()) r.names.push_back(name);
+    r.wild = name.find_first_of("*?") != std::string::npos ||
+             lstrcmpiA(name.c_str(), "All") == 0;
+    return r;
+}
+
+static std::string XmpArguments(const std::vector<XmpRequest>& requests, bool showMissing)
+{
+    std::string args = "-charset\nfilename=utf8\n-charset\nutf8\n"
+                       "-G0:1\n-s\n-a\n-ec\n-sep\n, \n";
+    // A group prefix on every tag means none can be read as an option.
+    for (const XmpRequest& r : requests)
+        for (const std::string& name : r.names)
+            args += "-" + (r.group.empty() ? std::string("All") : r.group) + ":" +
+                    name + "\n";
+    if (showMissing) args += "-XMP:All\n"; // tells whether the file has any XMP
+    return args;
+}
+
+static bool XmpMatches(const XmpRequest& r, const std::string& name, const ExifTag& tag)
+{
+    const std::vector<std::string> have = XmpSplit(tag.group, ':');
+    for (std::string want : XmpSplit(r.group, ':')) {
+        want.erase(0, want.find_first_not_of("0123456789")); // "1IPTC" -> "IPTC"
+        if (want.empty() || want == "*" || lstrcmpiA(want.c_str(), "All") == 0) continue;
+        if (std::none_of(have.begin(), have.end(), [&](const std::string& h) {
+                return lstrcmpiA(h.c_str(), want.c_str()) == 0;
+            }))
+            return false;
+    }
+    const std::string bare = name.substr(0, name.find('#'));
+    return lstrcmpiA(bare.c_str(), "All") == 0 ||
+           PathMatchSpecA(tag.name.c_str(), bare.c_str());
+}
+
+// "GPSLatitude" -> "GPS Latitude", "creatorAddress" -> "Creator Address"
+static std::wstring XmpTitle(const std::string& s)
+{
+    const auto upper = [](char c) { return c >= 'A' && c <= 'Z'; };
+    const auto lower = [](char c) { return c >= 'a' && c <= 'z'; };
+    const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i], prev = i ? s[i - 1] : '\0';
+        const char next = i + 1 < s.size() ? s[i + 1] : '\0';
+        const char after = i + 2 < s.size() ? s[i + 2] : '\0';
+        const bool plural = next == 's' && !lower(after); // "URLs", "IDs"
+        if ((upper(c) && (lower(prev) || (digit(prev) && lower(next)))) ||
+            (upper(c) && upper(prev) && lower(next) && !plural) ||
+            (digit(c) && lower(prev)))
+            out += ' ';
+        out += c == '_' ? ' ' : c;
+    }
+    std::wstring w = XmpWide(out);
+    if (!w.empty()) CharUpperBuffW(&w[0], 1);
+    return w;
+}
+
+static XmpList XmpSelect(const ExifTags& raw, const std::vector<XmpRequest>& requests,
                          bool showMissing)
 {
-    std::vector<std::vector<size_t>> hits(wanted.size());
+    std::vector<std::vector<size_t>> hits(requests.size());
     std::vector<char> used(raw.size(), 0);
-    std::vector<std::string> values(raw.size());
-    for (size_t i = 0; i < raw.size(); ++i) {
-        values[i] = XmpClean(raw[i].second);
-        // Qualifiers and struct/array parents are not shown; empty values are.
-        used[i] = raw[i].first.find('?') != std::string::npos ||
-                  values[i].compare(0, 5, "type=") == 0;
-    }
-    for (size_t w = 0; w < wanted.size(); ++w) { // exact keys and struct members
-        const std::string& k = wanted[w];
-        for (size_t i = 0; i < raw.size(); ++i) {
-            const std::string& have = raw[i].first;
-            if (!used[i] && have.size() >= k.size() &&
-                StrCmpNIA(have.c_str(), k.c_str(), (int)k.size()) == 0 &&
-                (have.size() == k.size() || have[k.size()] == '/' || have[k.size()] == '[')) {
-                hits[w].push_back(i);
-                used[i] = 1;
-            }
-        }
-    }
-    for (size_t w = 0; w < wanted.size(); ++w) { // short tag name fallback
-        if (!hits[w].empty()) continue;
-        const std::string name = XmpLeaf(wanted[w]);
-        // A filled value beats an empty one of the same name.
-        for (int pass = 0; pass < 2 && hits[w].empty(); ++pass) {
-            for (size_t i = 0; i < raw.size(); ++i) {
-                if (!used[i] && (pass == 1 || !values[i].empty()) &&
-                    raw[i].first.find('/') == std::string::npos &&
-                    lstrcmpiA(XmpLeaf(raw[i].first).c_str(), name.c_str()) == 0) {
-                    hits[w].push_back(i);
-                    used[i] = 1;
-                    break;
+    const auto score = [&](size_t i) { // filled first, then XMP
+        return (XmpClean(raw[i].value).empty() ? 0 : 2) +
+               (raw[i].group.compare(0, 3, "XMP") == 0 ? 1 : 0);
+    };
+    for (int pass = 0; pass < 2; ++pass) { // named tags claim before wildcards
+        for (size_t w = 0; w < requests.size(); ++w) {
+            const XmpRequest& r = requests[w];
+            if (r.wild != (pass == 1)) continue;
+            for (const std::string& name : r.names) {
+                size_t best = raw.size();
+                for (size_t i = 0; i < raw.size(); ++i) {
+                    if (used[i] || !XmpMatches(r, name, raw[i])) continue;
+                    if (r.wild) {
+                        hits[w].push_back(i);
+                        used[i] = 1;
+                    } else if (best == raw.size() || score(i) > score(best)) {
+                        best = i;
+                    }
+                }
+                if (best != raw.size()) {
+                    hits[w].push_back(best);
+                    used[best] = 1;
                 }
             }
         }
     }
     auto fields = std::make_shared<std::vector<XmpField>>();
-    const auto add = [&](const std::string& key, const std::string& value) {
-        std::wstring label = XmpWide(XmpLeaf(key));
-        if (!label.empty()) CharUpperBuffW(&label[0], 1);
-        fields->push_back({ label, XmpWide(value) });
-    };
-    std::vector<char> shown(raw.size(), 0); // entries that get a row
-    for (const auto& group : hits)
-        for (size_t i : group) shown[i] = 1;
-    for (size_t w = 0; w < wanted.size(); ++w) {
-        for (size_t i : hits[w]) add(raw[i].first, values[i]);
-        if (!showMissing || raw.empty() || !hits[w].empty()) continue;
-        // No placeholder if an overlapping wanted line already shows this tag.
-        const std::string& k = wanted[w];
-        bool covered = false;
-        for (size_t i = 0; i < raw.size() && !covered; ++i) {
-            const std::string& have = raw[i].first;
-            covered = shown[i] && have.size() >= k.size() &&
-                      StrCmpNIA(have.c_str(), k.c_str(), (int)k.size()) == 0 &&
-                      (have.size() == k.size() || have[k.size()] == '/' ||
-                       have[k.size()] == '[');
-        }
-        if (!covered) add(k, std::string());
+    for (size_t w = 0; w < requests.size(); ++w) {
+        const XmpRequest& r = requests[w];
+        for (size_t i : hits[w])
+            fields->push_back({ !r.wild && !r.label.empty() ? XmpWide(r.label)
+                                                            : XmpTitle(raw[i].name),
+                                XmpWide(XmpClean(raw[i].value)) });
+        if (!showMissing || raw.empty() || r.wild || !hits[w].empty()) continue;
+        bool covered = false; // already shown by an overlapping line
+        for (const std::string& name : r.names)
+            for (size_t i = 0; i < raw.size() && !covered; ++i)
+                covered = used[i] && XmpMatches(r, name, raw[i]);
+        if (!covered)
+            fields->push_back({ r.label.empty() ? XmpTitle(r.title) : XmpWide(r.label),
+                                std::wstring() });
     }
     return fields;
 }
@@ -724,50 +785,6 @@ static void XmpReload(XmpStore& store)
     store.cache.clear();
 }
 
-// Read-only view of a whole file; pages are loaded only when touched.
-struct XmpMapping {
-    HANDLE file, mapping = nullptr;
-    const uint8_t* data = nullptr;
-    size_t size = 0;
-
-    explicit XmpMapping(const wchar_t* path)
-        : file(OpenShared(path, FILE_ATTRIBUTE_NORMAL))
-    {
-        LARGE_INTEGER n = {};
-        if (file == INVALID_HANDLE_VALUE || !GetFileSizeEx(file, &n) || n.QuadPart <= 0)
-            return;
-        mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
-        if (mapping)
-            data = static_cast<const uint8_t*>(
-                MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
-        if (data) size = (size_t)n.QuadPart;
-    }
-    ~XmpMapping()
-    {
-        if (data) UnmapViewOfFile(data);
-        if (mapping) CloseHandle(mapping);
-        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
-    }
-    XmpMapping(const XmpMapping&) = delete;
-    XmpMapping& operator=(const XmpMapping&) = delete;
-};
-
-static void XmpParse(const uint8_t* data, size_t size, const wchar_t* name, XvPairs& raw)
-{
-    if (!data || !size) return;
-    const Exiv2Api& api = GetExiv2();
-    std::string packet = FindPacket(data, size, IsPdf(name));
-    if (!packet.empty()) {
-        packet.append(128, ' '); // Exiv2's XMP type test needs at least 80 bytes
-        if (api.Read(reinterpret_cast<const uint8_t*>(packet.data()), packet.size(), raw) &&
-            !raw.empty())
-            return;
-        raw.clear();
-    }
-    if (!IsPdf(name) && size <= 64u * 1024 * 1024)
-        api.Read(data, size, raw);
-}
-
 // ================================================================ ZIP entries (7z.dll)
 
 static const GUID kIidUnknown = { 0, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
@@ -1014,18 +1031,64 @@ static XmpList XmpNotice(const wchar_t* text)
         std::vector<XmpField>{ { L"XMP", text } });
 }
 
+static std::string XmpUtf8(const std::wstring& w)
+{
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(),
+                                      nullptr, 0, nullptr, nullptr);
+    std::string s((size_t)std::max(0, n), '\0');
+    if (n > 0)
+        WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &s[0], n,
+                            nullptr, nullptr);
+    return s;
+}
+
+// A ZIP entry written to %TEMP%, deleted when this goes out of scope.
+struct XmpTempFile {
+    std::wstring path; // empty on failure
+
+    XmpTempFile(const std::vector<BYTE>& data, const std::wstring& entry)
+    {
+        wchar_t folder[MAX_PATH + 1] = {};
+        const DWORD n = GetTempPathW(MAX_PATH + 1, folder);
+        if (!n || n > MAX_PATH) return;
+        std::wstring ext = PathFindExtensionW(entry.c_str());
+        if (ext.size() > 16 || ext.find_first_not_of(
+                L".abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") !=
+                std::wstring::npos)
+            ext.clear();
+        static LONG serial = 0;
+        const std::wstring name = folder + std::wstring(L"xmp_") +
+            std::to_wstring(GetCurrentProcessId()) + L"_" +
+            std::to_wstring(GetTickCount64()) + L"_" +
+            std::to_wstring(InterlockedIncrement(&serial)) + ext;
+        const HANDLE f = CreateFileW(name.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                     FILE_ATTRIBUTE_TEMPORARY, nullptr);
+        if (f == INVALID_HANDLE_VALUE) return;
+        DWORD put = 0;
+        const bool ok = WriteFile(f, data.data(), (DWORD)data.size(), &put, nullptr) &&
+                        put == data.size();
+        CloseHandle(f);
+        if (ok) path = name;
+        else DeleteFileW(name.c_str());
+    }
+    ~XmpTempFile() { if (!path.empty()) DeleteFileW(path.c_str()); }
+    XmpTempFile(const XmpTempFile&) = delete;
+    XmpTempFile& operator=(const XmpTempFile&) = delete;
+};
+
 // 'entry' is the ZIP page on screen; ignored for other files.
 static XmpList LookupXmp(const std::wstring& path, long long entry)
 {
     static XmpStore store;
     static std::wstring listed; // the ZIP that 'pages' belongs to
     static std::vector<ZipPage> pages;
+    static ExifToolBridge tool;
     Lock lock(store.mutex.cs);
     XmpReload(store);
     const bool zip = IsZip(path.c_str());
     if (store.wanted.empty() || (zip && entry < 0)) return nullptr;
-    if (!GetExiv2().ok)
-        return XmpNotice(L"codec\\exiv2.dll did not load (needs 0.28.x MSVC x64)");
+    if (!ExifToolBridge::Installed())
+        return XmpNotice(L"codec\\exiftool.exe did not load");
     if (zip && !GetSevenZip()) return XmpNotice(L"codec\\7z.dll did not load");
 
     const std::wstring file = path + L"|" + std::to_wstring(XmpStamp(path));
@@ -1033,7 +1096,8 @@ static XmpList LookupXmp(const std::wstring& path, long long entry)
     const auto found = store.cache.find(id);
     if (found != store.cache.end()) return found->second;
 
-    XvPairs raw;
+    std::wstring target = path;
+    std::unique_ptr<XmpTempFile> temp;
     if (zip) {
         const ZipArchive archive(path.c_str());
         if (!archive.open) return nullptr;
@@ -1043,12 +1107,27 @@ static XmpList LookupXmp(const std::wstring& path, long long entry)
         }
         if ((size_t)entry >= pages.size()) return nullptr;
         const std::vector<BYTE> data = archive.Read(pages[(size_t)entry]);
-        XmpParse(data.data(), data.size(), pages[(size_t)entry].name.c_str(), raw);
-    } else {
-        const XmpMapping map(path.c_str());
-        XmpParse(map.data, map.size, path.c_str(), raw);
+        if (data.empty()) return nullptr;
+        temp.reset(new XmpTempFile(data, pages[(size_t)entry].name));
+        if (temp->path.empty()) return XmpNotice(L"could not write to %TEMP%");
+        target = temp->path;
     }
-    const XmpList list = XmpSelect(raw, store.wanted, store.showMissing);
+
+    std::vector<XmpRequest> requests;
+    for (const std::string& line : store.wanted)
+        requests.push_back(XmpParseRequest(line));
+    if (!tool.Ensure()) return XmpNotice(L"codec\\exiftool.exe did not load");
+    std::string reply;
+    if (!tool.Execute(XmpArguments(requests, store.showMissing) + XmpUtf8(target) + "\n",
+                      reply)) // not cached, so a later visit retries
+        return XmpNotice(tool.Answered() ? L"codec\\exiftool.exe stopped responding"
+                                         : L"codec\\exiftool.exe did not load");
+    ExifTags raw = ParseReply(reply);
+    if (zip) // file-system facts about the temporary copy are meaningless
+        raw.erase(std::remove_if(raw.begin(), raw.end(), [](const ExifTag& t) {
+                      return t.group.find("System") != std::string::npos;
+                  }), raw.end());
+    const XmpList list = XmpSelect(raw, requests, store.showMissing);
     if (store.cache.size() >= 500) store.cache.clear();
     store.cache.emplace(id, list);
     return list;
