@@ -1,4 +1,3 @@
-// XMP_OVERLAY_ONLY: draws the XMP dialog over viewer.dll; decodes no media.
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -10,11 +9,13 @@
 
 #include <windows.h>
 #include <objbase.h>
+#include <propidl.h>
 #include <commctrl.h>
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <stdint.h>
 #include <string.h>
+#include <wchar.h>
 #include <algorithm>
 #include <initializer_list>
 #include <memory>
@@ -50,12 +51,20 @@ static bool HasExt(const wchar_t* path, std::initializer_list<const wchar_t*> li
 }
 static bool IsZip(const wchar_t* p) { return HasExt(p, { L".zip" }); }
 static bool IsPdf(const wchar_t* p) { return HasExt(p, { L".pdf" }); }
-static bool IsMedia(const wchar_t* p)
+// Must match viewer.cpp, or ZIP page numbers would not line up.
+static bool IsMedia(const wchar_t* path)
 {
-    return HasExt(p, { L".mp4", L".m4v", L".m4a", L".mov", L".mkv", L".webm", L".avi",
-                       L".wmv", L".wma", L".asf", L".flv", L".mpg", L".mpeg", L".ts",
-                       L".m2ts", L".mts", L".mp3", L".aac", L".flac", L".wav", L".ogg",
-                       L".opus", L".aif", L".aiff", L".3gp" });
+    const wchar_t* ext = PathFindExtensionW(path);
+    if (!*ext) return false;
+    static const wchar_t known[] =
+        L",mp4,m4v,m4a,m4b,m4r,mov,3gp,3g2,mj2,f4v,f4a,mkv,mka,mk3d,webm,avi,divx,"
+        L"wmv,wma,asf,flv,mpg,mpeg,mpe,vob,m1v,m2v,ts,m2t,m2ts,mts,mp1,mp2,mp3,mpa,"
+        L"aac,ac3,eac3,flac,wav,w64,aif,aiff,aifc,caf,au,snd,ogg,oga,ogv,ogm,spx,"
+        L"opus,amr,awb,ape,wv,tta,tak,mpc,dts,dtshd,thd,mlp,ra,rm,rmvb,mxf,gxf,nut,"
+        L"nsv,dv,y4m,ivf,h261,h263,h264,264,h265,265,hevc,vvc,266,obu,mjpg,mjpeg,"
+        L"vc1,dsf,dff,voc,swf,wtv,dvr-ms,roq,bik,bk2,smk,str,pva,amv,";
+    const std::wstring wanted = L"," + std::wstring(ext + 1) + L",";
+    return StrStrIW(known, wanted.c_str()) != nullptr;
 }
 
 static HANDLE OpenShared(const wchar_t* path, DWORD flags)
@@ -420,15 +429,16 @@ static std::string XmpLeaf(const std::string& key)
     return leaf;
 }
 
-static XmpList XmpSelect(const XvPairs& raw, const std::vector<std::string>& wanted)
+static XmpList XmpSelect(const XvPairs& raw, const std::vector<std::string>& wanted,
+                         bool showMissing)
 {
     std::vector<std::vector<size_t>> hits(wanted.size());
     std::vector<char> used(raw.size(), 0);
     std::vector<std::string> values(raw.size());
     for (size_t i = 0; i < raw.size(); ++i) {
         values[i] = XmpClean(raw[i].second);
-        // Qualifiers and empty struct parents are not shown.
-        used[i] = values[i].empty() || raw[i].first.find('?') != std::string::npos ||
+        // Qualifiers and struct/array parents are not shown; empty values are.
+        used[i] = raw[i].first.find('?') != std::string::npos ||
                   values[i].compare(0, 5, "type=") == 0;
     }
     for (size_t w = 0; w < wanted.size(); ++w) { // exact keys and struct members
@@ -446,22 +456,43 @@ static XmpList XmpSelect(const XvPairs& raw, const std::vector<std::string>& wan
     for (size_t w = 0; w < wanted.size(); ++w) { // short tag name fallback
         if (!hits[w].empty()) continue;
         const std::string name = XmpLeaf(wanted[w]);
-        for (size_t i = 0; i < raw.size(); ++i) {
-            if (!used[i] && raw[i].first.find('/') == std::string::npos &&
-                lstrcmpiA(XmpLeaf(raw[i].first).c_str(), name.c_str()) == 0) {
-                hits[w].push_back(i);
-                used[i] = 1;
-                break;
+        // A filled value beats an empty one of the same name.
+        for (int pass = 0; pass < 2 && hits[w].empty(); ++pass) {
+            for (size_t i = 0; i < raw.size(); ++i) {
+                if (!used[i] && (pass == 1 || !values[i].empty()) &&
+                    raw[i].first.find('/') == std::string::npos &&
+                    lstrcmpiA(XmpLeaf(raw[i].first).c_str(), name.c_str()) == 0) {
+                    hits[w].push_back(i);
+                    used[i] = 1;
+                    break;
+                }
             }
         }
     }
     auto fields = std::make_shared<std::vector<XmpField>>();
+    const auto add = [&](const std::string& key, const std::string& value) {
+        std::wstring label = XmpWide(XmpLeaf(key));
+        if (!label.empty()) CharUpperBuffW(&label[0], 1);
+        fields->push_back({ label, XmpWide(value) });
+    };
+    std::vector<char> shown(raw.size(), 0); // entries that get a row
     for (const auto& group : hits)
-        for (size_t i : group) {
-            std::wstring label = XmpWide(XmpLeaf(raw[i].first));
-            if (!label.empty()) CharUpperBuffW(&label[0], 1);
-            fields->push_back({ label, XmpWide(values[i]) });
+        for (size_t i : group) shown[i] = 1;
+    for (size_t w = 0; w < wanted.size(); ++w) {
+        for (size_t i : hits[w]) add(raw[i].first, values[i]);
+        if (!showMissing || raw.empty() || !hits[w].empty()) continue;
+        // No placeholder if an overlapping wanted line already shows this tag.
+        const std::string& k = wanted[w];
+        bool covered = false;
+        for (size_t i = 0; i < raw.size() && !covered; ++i) {
+            const std::string& have = raw[i].first;
+            covered = shown[i] && have.size() >= k.size() &&
+                      StrCmpNIA(have.c_str(), k.c_str(), (int)k.size()) == 0 &&
+                      (have.size() == k.size() || have[k.size()] == '/' ||
+                       have[k.size()] == '[');
         }
+        if (!covered) add(k, std::string());
+    }
     return fields;
 }
 
@@ -470,6 +501,7 @@ static XmpList XmpSelect(const XvPairs& raw, const std::vector<std::string>& wan
 struct XmpStore {
     GlobalMutex mutex; // also serializes every exiv2 call
     std::vector<std::string> wanted;
+    bool showMissing = false; // "@ShowMissing" in xmp.txt
     std::wstring file;
     unsigned long long stamp = 0;
     bool loaded = false;
@@ -509,6 +541,7 @@ static void XmpReload(XmpStore& store)
     if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);
 
     store.wanted.clear();
+    store.showMissing = false;
     for (size_t p = 0; p < text.size();) {
         size_t end = text.find('\n', p);
         if (end == std::string::npos) end = text.size();
@@ -517,6 +550,10 @@ static void XmpReload(XmpStore& store)
         const size_t a = line.find_first_not_of(" \t\r");
         if (a == std::string::npos || line[a] == '#' || line[a] == ';') continue;
         line = line.substr(a, line.find_last_not_of(" \t\r") - a + 1);
+        if (lstrcmpiA(line.c_str(), "@ShowMissing") == 0) {
+            store.showMissing = true;
+            continue;
+        }
         XmpReplace(line, "Xmp.Iptc4xmpCore.", "Xmp.iptc.");
         XmpReplace(line, "Xmp.Iptc4xmpExt.", "Xmp.iptcExt.");
         store.wanted.push_back(line);
@@ -568,28 +605,305 @@ static void XmpParse(const uint8_t* data, size_t size, const wchar_t* name, XvPa
     api.Read(reinterpret_cast<const uint8_t*>(packet.data()), packet.size(), raw);
 }
 
+// ================================================================ ZIP entries (7z.dll)
+
+static const GUID kIidUnknown = { 0, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+#define SEVENZIP_IID(name, group, id) \
+    static const GUID name = { 0x23170f69, 0x40c1, 0x278a, { 0, 0, 0, group, 0, id, 0, 0 } }
+
+SEVENZIP_IID(IID_SeqInStream, 3, 0x01);
+SEVENZIP_IID(IID_SeqOutStream, 3, 0x02);
+SEVENZIP_IID(IID_InStream_, 3, 0x03);
+SEVENZIP_IID(IID_Progress_, 0, 0x05);
+SEVENZIP_IID(IID_InArchive_, 6, 0x60);
+SEVENZIP_IID(IID_ExtractCallback_, 6, 0x20);
+
+// Method order is the 7-Zip ABI.
+struct ISeqInStream : IUnknown {
+    STDMETHOD(Read)(void* data, UINT32 size, UINT32* processed) = 0;
+};
+struct IInStream_ : ISeqInStream {
+    STDMETHOD(Seek)(INT64 offset, UINT32 origin, UINT64* position) = 0;
+};
+struct ISeqOutStream : IUnknown {
+    STDMETHOD(Write)(const void* data, UINT32 size, UINT32* processed) = 0;
+};
+struct IProgress_ : IUnknown {
+    STDMETHOD(SetTotal)(UINT64 total) = 0;
+    STDMETHOD(SetCompleted)(const UINT64* done) = 0;
+};
+struct IExtractCallback_ : IProgress_ {
+    STDMETHOD(GetStream)(UINT32 index, ISeqOutStream** out, INT32 mode) = 0;
+    STDMETHOD(PrepareOperation)(INT32 mode) = 0;
+    STDMETHOD(SetOperationResult)(INT32 result) = 0;
+};
+struct IInArchive_ : IUnknown {
+    STDMETHOD(Open)(IInStream_* stream, const UINT64* maxCheck, IUnknown* callback) = 0;
+    STDMETHOD(Close)() = 0;
+    STDMETHOD(GetNumberOfItems)(UINT32* count) = 0;
+    STDMETHOD(GetProperty)(UINT32 index, PROPID id, PROPVARIANT* value) = 0;
+    STDMETHOD(Extract)(const UINT32* indices, UINT32 count, INT32 test,
+                       IExtractCallback_* callback) = 0;
+};
+
+template <class I>
+struct ComObject : I {
+    LONG refs = 1;
+    virtual ~ComObject() {}
+    virtual bool Supports(REFIID iid) = 0;
+    STDMETHODIMP QueryInterface(REFIID iid, void** out) override
+    {
+        if (iid == kIidUnknown || Supports(iid)) {
+            *out = static_cast<I*>(this);
+            this->AddRef();
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&refs); }
+    STDMETHODIMP_(ULONG) Release() override
+    {
+        const ULONG n = InterlockedDecrement(&refs);
+        if (!n) delete this;
+        return n;
+    }
+};
+
+struct FileStream : ComObject<IInStream_> {
+    HANDLE file;
+    explicit FileStream(HANDLE f) : file(f) {}
+    ~FileStream() override { CloseHandle(file); }
+    bool Supports(REFIID iid) override
+    {
+        return iid == IID_InStream_ || iid == IID_SeqInStream;
+    }
+    STDMETHODIMP Read(void* data, UINT32 size, UINT32* processed) override
+    {
+        DWORD got = 0;
+        const BOOL ok = ReadFile(file, data, size, &got, nullptr);
+        if (processed) *processed = got;
+        return ok ? S_OK : E_FAIL;
+    }
+    STDMETHODIMP Seek(INT64 offset, UINT32 origin, UINT64* position) override
+    {
+        LARGE_INTEGER to, at = {};
+        to.QuadPart = offset;
+        if (origin > 2 || !SetFilePointerEx(file, to, &at, origin)) return E_FAIL;
+        if (position) *position = (UINT64)at.QuadPart;
+        return S_OK;
+    }
+};
+
+struct MemoryStream : ComObject<ISeqOutStream> {
+    std::vector<BYTE> data;
+    size_t limit = 0;
+    bool Supports(REFIID iid) override { return iid == IID_SeqOutStream; }
+    STDMETHODIMP Write(const void* src, UINT32 size, UINT32* processed) override
+    {
+        const size_t take = std::min<size_t>(size, limit - data.size());
+        const BYTE* p = static_cast<const BYTE*>(src);
+        try { data.insert(data.end(), p, p + take); }
+        catch (...) { return E_OUTOFMEMORY; }
+        if (processed) *processed = (UINT32)take;
+        return take == size ? S_OK : E_ABORT; // stop once the limit is reached
+    }
+};
+
+struct EntryExtractor : ComObject<IExtractCallback_> {
+    UINT32 target;
+    MemoryStream* out;
+    EntryExtractor(UINT32 index, size_t limit) : target(index), out(new MemoryStream)
+    {
+        out->limit = limit;
+    }
+    ~EntryExtractor() override { out->Release(); }
+    bool Supports(REFIID iid) override
+    {
+        return iid == IID_ExtractCallback_ || iid == IID_Progress_;
+    }
+    STDMETHODIMP SetTotal(UINT64) override { return S_OK; }
+    STDMETHODIMP SetCompleted(const UINT64*) override { return S_OK; }
+    STDMETHODIMP PrepareOperation(INT32) override { return S_OK; }
+    STDMETHODIMP SetOperationResult(INT32) override { return S_OK; }
+    STDMETHODIMP GetStream(UINT32 index, ISeqOutStream** stream, INT32 mode) override
+    {
+        *stream = nullptr;
+        if (mode == 0 && index == target) {
+            out->AddRef();
+            *stream = out;
+        }
+        return S_OK;
+    }
+};
+
+typedef HRESULT(WINAPI* CreateObjectFn)(const GUID*, const GUID*, void**);
+
+static CreateObjectFn GetSevenZip()
+{
+    static const CreateObjectFn create = [] {
+        wchar_t module[32768] = {};
+        GetModuleFileNameW(g_module, module, 32768);
+        std::wstring path = module;
+        path.erase(path.find_last_of(L"\\/") + 1);
+        path += L"codec\\7z.dll";
+        CreateObjectFn fn;
+        Bind(LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH),
+             fn, "CreateObject");
+        return fn;
+    }();
+    return create;
+}
+
+struct ZipPage { UINT32 index; std::wstring name; };
+
+// viewer.dll has already loaded these if the ZIP holds files that need them.
+static bool IsZipPage(const wchar_t* name)
+{
+    if (HasExt(name, { L".jpg", L".jpeg", L".jpe", L".jfif", L".png", L".webp",
+                       L".jxl", L".gif" }))
+        return true;
+    if (IsPdf(name)) return GetModuleHandleW(L"pdfium.dll") != nullptr;
+    if (HasExt(name, { L".psd", L".psb" }))
+        return GetModuleHandleW(L"psd_sdk.dll") != nullptr;
+    if (!IsMedia(name)) return false;
+    for (int v = 58; v <= 70; ++v)
+        if (GetModuleHandleW((L"avformat-" + std::to_wstring(v) + L".dll").c_str()))
+            return true;
+    return false;
+}
+
+struct ZipArchive {
+    IInArchive_* handler = nullptr;
+    bool open = false;
+
+    explicit ZipArchive(const wchar_t* path)
+    {
+        const CreateObjectFn create = GetSevenZip();
+        const GUID zip = { 0x23170f69, 0x40c1, 0x278a,
+                           { 0x10, 0, 0, 0x01, 0x10, 0x01, 0, 0 } };
+        if (!create ||
+            create(&zip, &IID_InArchive_, reinterpret_cast<void**>(&handler)) != S_OK)
+            return;
+        const HANDLE file = OpenShared(path, FILE_ATTRIBUTE_NORMAL);
+        if (file == INVALID_HANDLE_VALUE) return;
+        FileStream* stream = new FileStream(file);
+        const UINT64 maxCheck = 1 << 23;
+        open = handler->Open(stream, &maxCheck, nullptr) == S_OK;
+        stream->Release();
+    }
+    ~ZipArchive()
+    {
+        if (handler) {
+            handler->Close();
+            handler->Release();
+        }
+    }
+    ZipArchive(const ZipArchive&) = delete;
+    ZipArchive& operator=(const ZipArchive&) = delete;
+
+    // The same filter and order as viewer.cpp.
+    std::vector<ZipPage> Pages() const
+    {
+        typedef void (WINAPI* FreeFn)(BSTR);
+        static const FreeFn release = [] {
+            FreeFn fn;
+            Bind(LoadLibraryExW(L"oleaut32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32),
+                 fn, "SysFreeString");
+            return fn;
+        }();
+        std::vector<ZipPage> pages;
+        UINT32 count = 0;
+        if (!open || handler->GetNumberOfItems(&count) != S_OK) return pages;
+        for (UINT32 i = 0; i < count; ++i) {
+            PROPVARIANT name = {}, isDir = {};
+            handler->GetProperty(i, 3 /* path */, &name);
+            handler->GetProperty(i, 6 /* folder */, &isDir);
+            const bool folder = isDir.vt == VT_BOOL && isDir.boolVal != VARIANT_FALSE;
+            if (name.vt == VT_BSTR && name.bstrVal) {
+                if (!folder && !wcsstr(name.bstrVal, L"__MACOSX") &&
+                    IsZipPage(name.bstrVal))
+                    pages.push_back({ i, name.bstrVal });
+                if (release) release(name.bstrVal);
+            }
+        }
+        std::sort(pages.begin(), pages.end(), [](const ZipPage& a, const ZipPage& b) {
+            return StrCmpLogicalW(a.name.c_str(), b.name.c_str()) < 0;
+        });
+        return pages;
+    }
+
+    // The start of one entry (all of it, unless it is very large).
+    std::vector<BYTE> Read(const ZipPage& page) const
+    {
+        const size_t limit =
+            (IsMedia(page.name.c_str()) ? 8u : 64u) * 1024u * 1024u;
+        EntryExtractor* callback = new EntryExtractor(page.index, limit);
+        handler->Extract(&page.index, 1, 0, callback); // "aborted" at the limit is fine
+        std::vector<BYTE> data = std::move(callback->out->data);
+        callback->Release();
+        return data;
+    }
+};
+
+// viewer.dll's current ZIP page, read from its window data; -1 if unavailable.
+// 104 is the offset of Viewer::page in viewer.cpp (MinGW x64).
+static long long XmpShownEntry(HWND viewer)
+{
+    const BYTE* data =
+        reinterpret_cast<const BYTE*>(GetWindowLongPtrW(viewer, GWLP_USERDATA));
+    struct Head { void* session; BYTE other[96]; size_t page; } head = {};
+    static_assert(sizeof(Head) == 112, "Viewer layout");
+    SIZE_T got = 0;
+    if (!data || !ReadProcessMemory(GetCurrentProcess(), data, &head, sizeof(head), &got) ||
+        got != sizeof(head) || !head.session || head.page > 0x7FFFFFFF)
+        return -1;
+    return (long long)head.page;
+}
+
 // ================================================================ Lookup
 
-static XmpList LookupXmp(const std::wstring& path)
+static XmpList XmpNotice(const wchar_t* text)
+{
+    return std::make_shared<std::vector<XmpField>>(
+        std::vector<XmpField>{ { L"XMP", text } });
+}
+
+// 'entry' is the ZIP page on screen; ignored for other files.
+static XmpList LookupXmp(const std::wstring& path, long long entry)
 {
     static XmpStore store;
+    static std::wstring listed; // the ZIP that 'pages' belongs to
+    static std::vector<ZipPage> pages;
     Lock lock(store.mutex.cs);
     XmpReload(store);
-    if (store.wanted.empty() || IsZip(path.c_str())) return nullptr;
+    const bool zip = IsZip(path.c_str());
+    if (store.wanted.empty() || (zip && entry < 0)) return nullptr;
     if (!GetExiv2().ok)
-        return std::make_shared<std::vector<XmpField>>(std::vector<XmpField>{
-            { L"XMP", L"codec\\exiv2.dll did not load (needs 0.28.x MSVC x64)" } });
+        return XmpNotice(L"codec\\exiv2.dll did not load (needs 0.28.x MSVC x64)");
+    if (zip && !GetSevenZip()) return XmpNotice(L"codec\\7z.dll did not load");
 
-    const std::wstring id = path + L"|" + std::to_wstring(XmpStamp(path));
+    const std::wstring file = path + L"|" + std::to_wstring(XmpStamp(path));
+    const std::wstring id = file + L"|" + std::to_wstring(zip ? entry : 0);
     const auto found = store.cache.find(id);
     if (found != store.cache.end()) return found->second;
 
     XvPairs raw;
-    {
+    if (zip) {
+        const ZipArchive archive(path.c_str());
+        if (!archive.open) return nullptr;
+        if (file != listed) {
+            pages = archive.Pages();
+            listed = file;
+        }
+        if ((size_t)entry >= pages.size()) return nullptr;
+        const std::vector<BYTE> data = archive.Read(pages[(size_t)entry]);
+        XmpParse(data.data(), data.size(), pages[(size_t)entry].name.c_str(), raw);
+    } else {
         const XmpMapping map(path.c_str());
         XmpParse(map.data, map.size, path.c_str(), raw);
     }
-    const XmpList list = XmpSelect(raw, store.wanted);
+    const XmpList list = XmpSelect(raw, store.wanted, store.showMissing);
     if (store.cache.size() >= 500) store.cache.clear();
     store.cache.emplace(id, list);
     return list;
@@ -606,6 +920,7 @@ struct Overlay {
     HWND viewer = nullptr, window = nullptr;
     std::wstring path;
     XmpList list;
+    long long entry = -1; // ZIP page on screen
     bool pending = false, pressed = false, dirty = false;
     RECT drawn = {}; // the area the current bitmap was laid out for
 };
@@ -721,9 +1036,16 @@ static bool Render(Overlay& o, const RECT& area)
 
 static void Refresh(Overlay& o)
 {
+    if (IsZip(o.path.c_str())) { // follow page changes
+        const long long entry = XmpShownEntry(o.viewer);
+        if (entry != o.entry) {
+            o.entry = entry;
+            o.pending = true;
+        }
+    }
     if (o.pending) {
         o.pending = false;
-        o.list = LookupXmp(o.path);
+        o.list = LookupXmp(o.path, o.entry);
         o.dirty = true;
         wchar_t text[64];
         wsprintfW(text, L"[xmp] fields: %u\n",
@@ -815,6 +1137,7 @@ static void OnViewerMessage(HWND hwnd, UINT msg, LPARAM lp)
             SetPropW(hwnd, kProp, o);
         }
         o->path = path;
+        o->entry = -1;
         o->list.reset();
         o->pressed = false;
         o->pending = true;
