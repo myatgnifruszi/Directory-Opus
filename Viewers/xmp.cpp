@@ -282,10 +282,8 @@ static ExifTags ParseReply(const std::string& reply)
         size_t colon = line.find(':', b);
         if (colon == std::string::npos) continue;
         if (++colon < line.size() && line[colon] == ' ') ++colon;
-        std::string val = XmpUnescape(line.substr(colon));
-        if (val == "-") continue;
         const ExifTag tag = { line.substr(1, close - 1), line.substr(a, b - a),
-                              std::move(val) };
+                              XmpUnescape(line.substr(colon)) };
         // Overlapping requests can print the same tag twice.
         const bool seen = std::any_of(tags.begin(), tags.end(), [&](const ExifTag& t) {
             return t.group == tag.group && t.name == tag.name && t.value == tag.value;
@@ -384,15 +382,16 @@ static XmpRequest XmpParseRequest(const std::string& line)
     return r;
 }
 
-static std::string XmpArguments(const std::vector<XmpRequest>& requests)
+static std::string XmpArguments(const std::vector<XmpRequest>& requests, bool showMissing)
 {
     std::string args = "-charset\nfilename=utf8\n-charset\nutf8\n"
-                       "-G0:1\n-s\n-a\n-f\n-ec\n-sep\n, \n";
+                       "-G0:1\n-s\n-a\n-ec\n-sep\n, \n";
     // A group prefix on every tag means none can be read as an option.
     for (const XmpRequest& r : requests)
         if (r.valid)
             args += "-" + (r.group.empty() ? std::string("All") : r.group) + ":" +
                     r.name + "\n";
+    if (showMissing) args += "-XMP:All\n"; // tells whether the file has any XMP
     return args;
 }
 
@@ -435,7 +434,8 @@ static std::wstring XmpTitle(const std::string& s)
     return w;
 }
 
-static XmpList XmpSelect(const ExifTags& raw, const std::vector<XmpRequest>& requests)
+static XmpList XmpSelect(const ExifTags& raw, const std::vector<XmpRequest>& requests,
+                         bool showMissing)
 {
     std::vector<std::vector<size_t>> hits(requests.size());
     std::vector<char> used(raw.size(), 0);
@@ -470,6 +470,13 @@ static XmpList XmpSelect(const ExifTags& raw, const std::vector<XmpRequest>& req
             fields->push_back({ !r.wild && !r.label.empty() ? XmpWide(r.label)
                                                             : XmpTitle(raw[i].name),
                                 XmpWide(XmpClean(raw[i].value)) });
+        if (!showMissing || raw.empty() || r.wild || !hits[w].empty()) continue;
+        bool covered = false; // already shown by an overlapping line
+        for (size_t i = 0; r.valid && i < raw.size() && !covered; ++i)
+            covered = used[i] && XmpMatches(r, raw[i]);
+        if (!covered)
+            fields->push_back({ r.label.empty() ? XmpTitle(r.name) : XmpWide(r.label),
+                                std::wstring() });
     }
     return fields;
 }
@@ -651,6 +658,7 @@ static void SaveXmpLayout(const XmpLayout& layout)
 struct XmpStore {
     GlobalMutex mutex;
     std::vector<std::string> wanted;
+    bool showMissing = false;     // "@ShowMissing" in xmp.txt
     unsigned long long stamp = 0; // of the file named by XmpLayoutStore::file
     std::unordered_map<std::wstring, XmpList> cache;
 };
@@ -697,6 +705,7 @@ static void XmpReload(XmpStore& store)
     XmpLayout layout = {};
 
     store.wanted.clear();
+    store.showMissing = false;
     for (size_t p = 0; p < text.size();) {
         size_t end = text.find('\n', p);
         if (end == std::string::npos) end = text.size();
@@ -707,7 +716,9 @@ static void XmpReload(XmpStore& store)
         line = line.substr(a, line.find_last_not_of(" \t\r") - a + 1);
         if (line[0] == '@') { // directives are never tag names
             double v[2] = {};
-            if (StrCmpNIA(line.c_str(), "@Pos=", 5) == 0) {
+            if (lstrcmpiA(line.c_str(), "@ShowMissing") == 0) {
+                store.showMissing = true;
+            } else if (StrCmpNIA(line.c_str(), "@Pos=", 5) == 0) {
                 if (XmpParseUnits(line.c_str() + 5, v, 2)) {
                     layout.x = v[0];
                     layout.y = v[1];
@@ -1079,7 +1090,7 @@ static XmpList LookupXmp(const std::wstring& path, long long entry, bool prefetc
     if (prefetch && InterlockedCompareExchange(&g_xmpQueued, 0, 0)) return nullptr;
     if (!tool.Ensure()) return XmpNotice(L"codec\\exiftool.exe did not load");
     std::string reply;
-    if (!tool.Execute(XmpArguments(requests) + XmpUtf8(target) + "\n",
+    if (!tool.Execute(XmpArguments(requests, store.showMissing) + XmpUtf8(target) + "\n",
                       reply)) // not cached, so a later visit retries
         return XmpNotice(tool.Answered() ? L"codec\\exiftool.exe stopped responding"
                                          : L"codec\\exiftool.exe did not load");
@@ -1088,7 +1099,7 @@ static XmpList LookupXmp(const std::wstring& path, long long entry, bool prefetc
         raw.erase(std::remove_if(raw.begin(), raw.end(), [](const ExifTag& t) {
                       return t.group.find("System") != std::string::npos;
                   }), raw.end());
-    const XmpList list = XmpSelect(raw, requests);
+    const XmpList list = XmpSelect(raw, requests, store.showMissing);
     if (store.cache.size() >= 500) store.cache.clear();
     store.cache.emplace(id, list);
     return list;
@@ -1276,7 +1287,7 @@ struct Overlay {
     std::wstring path;
     XmpList list;
     long long entry = -1; // ZIP page on screen
-    bool dirty = false, awaitPage = false, holdHide = false; // awaitPage: ZIP page not known yet
+    bool dirty = false, awaitPage = false; // awaitPage: ZIP page not known yet
     uint64_t generation = 0;               // the only result this overlay accepts
     ULONGLONG loadedAt = 0;
     XmpGeometry drawn = {}; // geometry last rendered; h is the height limit
@@ -1664,7 +1675,7 @@ static void Refresh(Overlay& o)
     }
     const HWND root = GetAncestor(o.viewer, GA_ROOT);
     // o.list changes only when a lookup completes, so the old frame stays until then.
-    if (o.holdHide || !o.list || o.list->empty() || !IsWindowVisible(o.viewer) || IsIconic(root)) {
+    if (!o.list || o.list->empty() || !IsWindowVisible(o.viewer) || IsIconic(root)) {
         EndDrag(o);
         ShowWindow(o.window, SW_HIDE);
         return;
@@ -1854,7 +1865,6 @@ static void OnViewerMessage(HWND hwnd, UINT msg, LPARAM lp)
     case DVPLUGINMSG_CLEAR:
     case DVPLUGINMSG_CLEARFORDELETE:
     case WM_DESTROY:
-    case WM_LBUTTONDOWN:
     case WM_LBUTTONUP:
     case WM_CAPTURECHANGED:
         break;
@@ -1894,19 +1904,6 @@ static void OnViewerMessage(HWND hwnd, UINT msg, LPARAM lp)
             DestroyWindow(o->window);
         }
         delete o;
-        return;
-    }
-    if (msg == WM_LBUTTONDOWN) {
-        if (!o->drag && !o->holdHide && o->window && IsWindowVisible(o->window)) {
-            o->holdHide = true;
-            ShowWindow(o->window, SW_HIDE);
-        }
-        return;
-    }
-    if (msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) {
-        if (!o->holdHide) return;
-        o->holdHide = false;
-        if (o->window) Refresh(*o);
         return;
     }
     if (msg == DVPLUGINMSG_CLEAR || msg == DVPLUGINMSG_CLEARFORDELETE) {
