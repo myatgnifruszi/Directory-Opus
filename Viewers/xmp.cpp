@@ -437,6 +437,12 @@ static std::wstring XmpTitle(const std::string& s)
 
 static XmpList XmpSelect(const ExifTags& raw, const std::vector<XmpRequest>& requests)
 {
+    if (requests.empty()) {
+        auto fields = std::make_shared<std::vector<XmpField>>();
+        for (const ExifTag& t : raw)
+            fields->push_back({ XmpTitle(t.name), XmpWide(XmpClean(t.value)) });
+        return fields;
+    }
     std::vector<std::vector<size_t>> hits(requests.size());
     std::vector<char> used(raw.size(), 0);
     const auto score = [&](size_t i) { // filled first, then XMP
@@ -1076,7 +1082,6 @@ static XmpList LookupXmp(const std::wstring& path, long long entry, bool prefetc
     std::vector<XmpRequest> requests;
     for (const std::string& line : store.wanted)
         requests.push_back(XmpParseRequest(line));
-    if (requests.empty()) requests.push_back(XmpParseRequest("XMP:All"));
     if (prefetch && InterlockedCompareExchange(&g_xmpQueued, 0, 0)) return nullptr;
     if (!tool.Ensure()) return XmpNotice(L"codec\\exiftool.exe did not load");
     std::string reply;
