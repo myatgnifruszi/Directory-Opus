@@ -1287,7 +1287,7 @@ struct Overlay {
     std::wstring path;
     XmpList list;
     long long entry = -1; // ZIP page on screen
-    bool dirty = false, awaitPage = false; // awaitPage: ZIP page not known yet
+    bool dirty = false, awaitPage = false, holdHide = false; // awaitPage: ZIP page not known yet
     uint64_t generation = 0;               // the only result this overlay accepts
     ULONGLONG loadedAt = 0;
     XmpGeometry drawn = {}; // geometry last rendered; h is the height limit
@@ -1675,7 +1675,7 @@ static void Refresh(Overlay& o)
     }
     const HWND root = GetAncestor(o.viewer, GA_ROOT);
     // o.list changes only when a lookup completes, so the old frame stays until then.
-    if (!o.list || o.list->empty() || !IsWindowVisible(o.viewer) || IsIconic(root)) {
+    if (o.holdHide || !o.list || o.list->empty() || !IsWindowVisible(o.viewer) || IsIconic(root)) {
         EndDrag(o);
         ShowWindow(o.window, SW_HIDE);
         return;
@@ -1865,6 +1865,7 @@ static void OnViewerMessage(HWND hwnd, UINT msg, LPARAM lp)
     case DVPLUGINMSG_CLEAR:
     case DVPLUGINMSG_CLEARFORDELETE:
     case WM_DESTROY:
+    case WM_LBUTTONDOWN:
     case WM_LBUTTONUP:
     case WM_CAPTURECHANGED:
         break;
@@ -1904,6 +1905,19 @@ static void OnViewerMessage(HWND hwnd, UINT msg, LPARAM lp)
             DestroyWindow(o->window);
         }
         delete o;
+        return;
+    }
+    if (msg == WM_LBUTTONDOWN) {
+        if (!o->drag && !o->holdHide && o->window && IsWindowVisible(o->window)) {
+            o->holdHide = true;
+            ShowWindow(o->window, SW_HIDE);
+        }
+        return;
+    }
+    if (msg == WM_LBUTTONUP || msg == WM_CAPTURECHANGED) {
+        if (!o->holdHide) return;
+        o->holdHide = false;
+        if (o->window) Refresh(*o);
         return;
     }
     if (msg == DVPLUGINMSG_CLEAR || msg == DVPLUGINMSG_CLEARFORDELETE) {
