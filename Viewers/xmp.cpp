@@ -491,7 +491,7 @@ struct XmpLayout { // 96-DPI units, fractional so physical pixels round-trip exa
     double w, h, divider; // h is the maximum height budget
 };
 struct XmpGeometry { int x, y, w, h, divider; }; // physical pixels, screen x/y
-enum { kZoneNone, kZoneLeft, kZoneRight, kZoneDivider };
+enum { kZoneNone, kZoneLeft, kZoneRight, kZoneDivider, kZoneValue };
 static const int kMinWidth = 120, kMinColumn = 24; // 96-DPI units
 static const int kEdgeGrip = 6;
 
@@ -1291,6 +1291,8 @@ struct Overlay {
     int drag = kZoneNone;
     XmpGeometry start = {}, live = {}; // physical pixels while dragging
     int anchorX = 0;                   // cursor x of the button press
+    struct Row { int top, bottom; std::wstring value; };
+    std::vector<Row> rows; // non-empty values of the frame on screen
 };
 
 // ---- DPI support, bound at run time
@@ -1425,6 +1427,39 @@ static POINT CursorPoint()
     return p;
 }
 
+// The copyable row under a client point, or null.
+static const Overlay::Row* HitRow(const Overlay& o, int x, int y)
+{
+    if (x < o.drawn.divider + 2) return nullptr;
+    for (const Overlay::Row& row : o.rows)
+        if (y >= row.top && y < row.bottom) return &row;
+    return nullptr;
+}
+
+// Takes a copy, so the text cannot change while the clipboard is in use.
+static void CopyText(HWND owner, const std::wstring value)
+{
+    std::wstring text;
+    for (const wchar_t c : value) { // the clipboard convention is CRLF
+        if (c == L'\n') text += L'\r';
+        text += c;
+    }
+    const SIZE_T bytes = (text.size() + 1) * sizeof(wchar_t);
+    const HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (!memory) return;
+    bool placed = false;
+    if (void* data = GlobalLock(memory)) {
+        memcpy(data, text.c_str(), bytes);
+        GlobalUnlock(memory);
+        if (OpenClipboard(owner)) {
+            placed = EmptyClipboard() &&
+                     SetClipboardData(CF_UNICODETEXT, memory);
+            CloseClipboard();
+        }
+    }
+    if (!placed) GlobalFree(memory); // otherwise the system owns it
+}
+
 // Callers hold an XmpDpiScope, so everything here is in physical pixels.
 static int HitZone(const Overlay& o, POINT p)
 {
@@ -1436,6 +1471,7 @@ static int HitZone(const Overlay& o, POINT p)
     if (x < edge) return kZoneLeft;
     if (x >= (r.right - r.left) - edge) return kZoneRight;
     if (x >= o.drawn.divider - 1 && x <= o.drawn.divider + 1) return kZoneDivider;
+    if (HitRow(o, x, p.y - r.top)) return kZoneValue;
     return kZoneNone;
 }
 
@@ -1553,6 +1589,7 @@ static bool Render(Overlay& o, const XmpGeometry& g, const RECT& mon, UINT dpi)
     bmi.bmiHeader.biBitCount = 32;
     void* bits = nullptr;
     HBITMAP bitmap = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    std::vector<Overlay::Row> rows;
     bool ok = false;
     if (bitmap) {
         HGDIOBJ oldBitmap = SelectObject(dc, bitmap);
@@ -1567,6 +1604,8 @@ static bool Render(Overlay& o, const XmpGeometry& g, const RECT& mon, UINT dpi)
                       DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
             DrawTextW(dc, fields[i].value.c_str(), -1, &right,
                       wrap | (cut[i] ? DT_END_ELLIPSIS : 0));
+            if (!fields[i].value.empty())
+                rows.push_back({ y, y + h, fields[i].value });
             y += h;
         }
         GdiFlush();
@@ -1589,6 +1628,7 @@ static bool Render(Overlay& o, const XmpGeometry& g, const RECT& mon, UINT dpi)
     DeleteObject(font);
     DeleteDC(dc);
     if (ok) {
+        o.rows.swap(rows);
         o.drawn = g;
         o.dpi = dpi;
     }
@@ -1731,21 +1771,43 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 o->dirty = true;
                 PostMessageW(hwnd, kRefresh, 0, 0);
                 return 0;
-            case WM_SETCURSOR:
-                if (!o->drag && !HitZone(*o, CursorPoint())) break;
-                SetSizeCursor();
+            case WM_SETCURSOR: {
+                const int zone = o->drag ? o->drag : HitZone(*o, CursorPoint());
+                if (!zone) break;
+                // The class has no cursor, so the arrow must be set explicitly.
+                if (zone == kZoneValue) SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+                else SetSizeCursor();
                 return TRUE;
+            }
             case WM_LBUTTONDOWN: {
                 // Use the press position, not where the cursor has moved to since.
                 POINT at = { (short)LOWORD(lp), (short)HIWORD(lp) };
                 ClientToScreen(hwnd, &at);
                 const int zone = HitZone(*o, at);
-                if (zone) {
+                if (zone && zone != kZoneValue) {
                     BeginDrag(*o, zone, at.x);
                     DragUpdate(*o);
                 }
                 return 0;
             }
+            case WM_RBUTTONDOWN:
+            case WM_RBUTTONUP: {
+                const POINT at = { (short)LOWORD(lp), (short)HIWORD(lp) };
+                POINT screen = at;
+                ClientToScreen(hwnd, &screen);
+                if (o->drag || HitZone(*o, screen) != kZoneValue) break;
+                if (msg == WM_RBUTTONUP)
+                    if (const Overlay::Row* row = HitRow(*o, at.x, at.y))
+                        CopyText(hwnd, row->value);
+                return 0;
+            }
+            case WM_CONTEXTMENU:
+                if (HitZone(*o, CursorPoint()) != kZoneValue) break;
+                return 0;
+            case WM_MOUSEWHEEL: // keep wheel scrolling working over values
+            case WM_MOUSEHWHEEL:
+                PostMessageW(o->viewer, msg, wp, lp);
+                return 0;
             case WM_MOUSEMOVE:
                 if (o->drag) {
                     SetSizeCursor(); // no WM_SETCURSOR while captured
