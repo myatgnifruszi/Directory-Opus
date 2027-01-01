@@ -1,0 +1,14 @@
+XMP-xmp:Advisory
+XMP-dc:Creator
+XMP-iptcExt:CreatorIdentifier
+XMP-iptcCore:CreatorAddress
+XMP-dc:Date
+XMP-dc:Description
+XMP-iptcExt:Event
+XMP-dc:Identifier
+XMP-dc:Language
+XMP-dc:Relation
+XMP-dc:Source
+XMP-dc:Subject
+XMP-dc:Title
+XMP-dc:Type
