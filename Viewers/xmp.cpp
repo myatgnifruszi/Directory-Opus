@@ -667,8 +667,12 @@ static unsigned long long XmpStamp(const std::wstring& path)
 {
     WIN32_FILE_ATTRIBUTE_DATA a = {};
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &a)) return 0;
-    return ((unsigned long long)a.ftLastWriteTime.dwHighDateTime << 32) |
-           a.ftLastWriteTime.dwLowDateTime;
+    const unsigned long long time =
+        ((unsigned long long)a.ftLastWriteTime.dwHighDateTime << 32) |
+        a.ftLastWriteTime.dwLowDateTime;
+    const unsigned long long size =
+        ((unsigned long long)a.nFileSizeHigh << 32) | a.nFileSizeLow;
+    return time ^ (size * 0x9E3779B97F4A7C15ULL);
 }
 
 static void XmpReload(XmpStore& store)
