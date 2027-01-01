@@ -388,9 +388,8 @@ static std::string MetaArguments(const std::vector<MetaRequest>& requests)
                        "-G0:1:2\n-s\n-a\n-ec\n-sep\n, \n";
     // A group prefix on every tag means none can be read as an option.
     for (const MetaRequest& r : requests)
-        if (r.valid)
-            args += "-" + (r.group.empty() ? std::string("All") : r.group) + ":" +
-                    r.name + "\n";
+        args += "-" + (r.group.empty() ? std::string("All") : r.group) + ":" +
+                r.name + "\n";
     return args;
 }
 
@@ -435,19 +434,13 @@ static std::wstring MetaTitle(const std::string& s)
 
 static MetaList MetaSelect(const ExifTags& raw, const std::vector<MetaRequest>& requests)
 {
-    if (requests.empty()) {
-        auto fields = std::make_shared<std::vector<MetaField>>();
-        for (const ExifTag& t : raw)
-            fields->push_back({ MetaTitle(t.name), MetaWide(MetaClean(t.value)) });
-        return fields;
-    }
     std::vector<std::vector<size_t>> hits(requests.size());
     std::vector<char> used(raw.size(), 0);
     const auto filled = [&](size_t i) { return !MetaClean(raw[i].value).empty(); };
     for (int pass = 0; pass < 2; ++pass) { // named tags claim before wildcards
         for (size_t w = 0; w < requests.size(); ++w) {
             const MetaRequest& r = requests[w];
-            if (!r.valid || r.wild != (pass == 1)) continue;
+            if (r.wild != (pass == 1)) continue;
             size_t best = raw.size();
             for (size_t i = 0; i < raw.size(); ++i) {
                 if (used[i] || !MetaMatches(r, raw[i])) continue;
@@ -733,6 +726,23 @@ static void MetaReload(MetaStore& store)
     shared.file = file;
     store.stamp = stamp;
     store.cache.clear();
+}
+
+static MetaStore& GetMetaStore()
+{
+    static MetaStore& store = *new MetaStore; // never destroyed
+    return store;
+}
+
+// The valid tag lines, in file order. The caller holds store.mutex.
+static std::vector<MetaRequest> MetaRequests(const MetaStore& store)
+{
+    std::vector<MetaRequest> requests;
+    for (const std::string& line : store.wanted) {
+        MetaRequest r = MetaParseRequest(line);
+        if (r.valid) requests.push_back(std::move(r));
+    }
+    return requests;
 }
 
 // ================================================================ ZIP entries (7z.dll)
@@ -1037,14 +1047,15 @@ static volatile LONG g_metaQueued = 0; // unstarted requests; cancels prefetch
 // 'entry' is the ZIP page on screen; ignored for other files.
 static MetaList LookupMeta(const std::wstring& path, long long entry, bool prefetch)
 {
-    static MetaStore& store = *new MetaStore;
+    MetaStore& store = GetMetaStore();
     static std::wstring& listed = *new std::wstring; // the ZIP that 'pages' belongs to
     static std::vector<ZipPage>& pages = *new std::vector<ZipPage>;
     ExifToolBridge& tool = SharedExifTool();
     Lock lock(store.mutex.cs);
     MetaReload(store);
+    const std::vector<MetaRequest> requests = MetaRequests(store);
     const bool zip = IsZip(path.c_str());
-    if (zip && entry < 0) return nullptr;
+    if (requests.empty() || (zip && entry < 0)) return nullptr;
     if (!ExifToolBridge::Installed())
         return MetaNotice(L"codec\\exiftool.exe did not load");
     if (zip && !GetSevenZip()) return MetaNotice(L"codec\\7z.dll did not load");
@@ -1071,9 +1082,6 @@ static MetaList LookupMeta(const std::wstring& path, long long entry, bool prefe
         target = temp->path;
     }
 
-    std::vector<MetaRequest> requests;
-    for (const std::string& line : store.wanted)
-        requests.push_back(MetaParseRequest(line));
     if (prefetch && InterlockedCompareExchange(&g_metaQueued, 0, 0)) return nullptr;
     if (!tool.Ensure()) return MetaNotice(L"codec\\exiftool.exe did not load");
     std::string reply;
@@ -1142,6 +1150,12 @@ class MetaWorker {
     {
         GetSevenZip();
         if (!ExifToolBridge::Installed()) return;
+        { // no tag lines, no ExifTool
+            MetaStore& store = GetMetaStore();
+            Lock lock(store.mutex.cs);
+            MetaReload(store);
+            if (MetaRequests(store).empty()) return;
+        }
         ExifToolBridge& tool = SharedExifTool();
         std::string reply;
         if (tool.Ensure()) tool.Execute("-ver\n", reply);
