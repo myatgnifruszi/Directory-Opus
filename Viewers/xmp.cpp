@@ -282,8 +282,10 @@ static ExifTags ParseReply(const std::string& reply)
         size_t colon = line.find(':', b);
         if (colon == std::string::npos) continue;
         if (++colon < line.size() && line[colon] == ' ') ++colon;
+        std::string val = XmpUnescape(line.substr(colon));
+        if (val == "-") continue;
         const ExifTag tag = { line.substr(1, close - 1), line.substr(a, b - a),
-                              XmpUnescape(line.substr(colon)) };
+                              std::move(val) };
         // Overlapping requests can print the same tag twice.
         const bool seen = std::any_of(tags.begin(), tags.end(), [&](const ExifTag& t) {
             return t.group == tag.group && t.name == tag.name && t.value == tag.value;
@@ -385,7 +387,7 @@ static XmpRequest XmpParseRequest(const std::string& line)
 static std::string XmpArguments(const std::vector<XmpRequest>& requests)
 {
     std::string args = "-charset\nfilename=utf8\n-charset\nutf8\n"
-                       "-G0:1\n-s\n-a\n-ec\n-sep\n, \n";
+                       "-G0:1\n-s\n-a\n-f\n-ec\n-sep\n, \n";
     // A group prefix on every tag means none can be read as an option.
     for (const XmpRequest& r : requests)
         if (r.valid)
@@ -435,9 +437,6 @@ static std::wstring XmpTitle(const std::string& s)
 
 static XmpList XmpSelect(const ExifTags& raw, const std::vector<XmpRequest>& requests)
 {
-    bool hasXmp = false;
-    for (const ExifTag& t : raw)
-        if (t.group.compare(0, 3, "XMP") == 0) { hasXmp = true; break; }
     std::vector<std::vector<size_t>> hits(requests.size());
     std::vector<char> used(raw.size(), 0);
     const auto score = [&](size_t i) { // filled first, then XMP
@@ -471,13 +470,6 @@ static XmpList XmpSelect(const ExifTags& raw, const std::vector<XmpRequest>& req
             fields->push_back({ !r.wild && !r.label.empty() ? XmpWide(r.label)
                                                             : XmpTitle(raw[i].name),
                                 XmpWide(XmpClean(raw[i].value)) });
-        if (!hasXmp || !r.valid || r.wild || !hits[w].empty()) continue;
-        bool covered = false; // already shown by an overlapping line
-        for (size_t i = 0; i < raw.size() && !covered; ++i)
-            covered = used[i] && XmpMatches(r, raw[i]);
-        if (!covered)
-            fields->push_back({ r.label.empty() ? XmpTitle(r.name) : XmpWide(r.label),
-                                std::wstring() });
     }
     return fields;
 }
