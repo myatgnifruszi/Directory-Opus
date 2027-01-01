@@ -3028,7 +3028,12 @@ struct Media {
     SwrContext* swr = nullptr;
     int inRate = 0, inFormat = -1, inChannels = 0;
     AVFrame* work = nullptr;
-    AVFrame* pending = nullptr; // next video frame, waiting for its time
+    struct ReadyFrame {
+        AVFrame* frame;
+        double time; // on the continuous (never wrapping) timeline
+    };
+    static const size_t kLookahead = 12;
+    std::deque<ReadyFrame> ready; // decoded video waiting for its time
     AVFrame* last = nullptr; // frame on screen
     std::shared_ptr<Picture> pool[3]; // frame buffers, reused when no longer shown
     std::deque<AVPacket*> vq, aq;
@@ -3037,9 +3042,25 @@ struct Media {
     std::deque<std::unique_ptr<Sound>> sounds;
     long long written = 0; // samples sent since the last reset
     double start = 0, audioBase = 0, wallBase = 0, wallStart = 0;
-    double pendingTime = 0, skip = 0;
+    double aSkip = 0, vSkip = 0;
     bool fileEof = false, vEof = false, aEof = false, audioStarted = false;
-    bool havePending = false, showNext = true, running = true;
+    bool showNext = true, running = true;
+
+    // Looping. "Timeline" times keep increasing; "local" times are within the file.
+    double aLoopOffset = 0, vLoopOffset = 0;
+    double aEnd = 0; // timeline end of the audio queued so far
+    double vEndLocal = 0; // local end of the video decoded in this pass
+    double demuxEnd = 0; // local end of the video demuxed in this pass
+    double playStart = 0; // timeline start of the pass being presented
+    std::deque<double> videoEnds; // demuxEnd of each wrap not yet resolved
+    std::deque<double> videoMarks; // new video offsets, decided by the audio
+    std::deque<double> bounds; // timeline boundaries not yet presented
+    bool aWrapping = false, vWrapping = false; // draining at a boundary
+    bool aLead = false; // next audio frame is the first of a new pass
+    bool loopDead = false;
+    int loopPackets = 0, emptyEofs = 0, dryWraps = 0;
+    DWORD lastRaw = 0; // waveOut position, extended to 64 bits
+    long long rawTotal = 0;
 
     Media()
     {
@@ -3195,13 +3216,14 @@ struct Media {
     {
         const Ffmpeg& f = GetFfmpeg();
         while (!stop) {
-            const int result = Receive(vdec, vq);
+            const int result = Receive(vdec, vq, false);
             if (result < 0) {
                 vEof = true;
                 return;
             }
             if (result == 1) {
-                if (FrameTime(work, vi, 0) < -0.01) {
+                dryWraps = 0;
+                if (VideoTime(work) < -0.01) {
                     f.av_frame_unref(work);
                     continue;
                 }
@@ -3210,6 +3232,7 @@ struct Media {
                 showNext = false;
                 return;
             }
+            if (vWrapping) return; // the audio has to set the next offset
             if (queuedBytes >= kMaxPacketBytes || !ReadPacket()) return;
         }
     }
@@ -3222,9 +3245,8 @@ struct Media {
         adec = OpenDecoder(ai);
         if (!vdec && !adec) return false;
         work = f.av_frame_alloc();
-        pending = f.av_frame_alloc();
         last = f.av_frame_alloc();
-        if (!work || !pending || !last) return false;
+        if (!work || !last) return false;
         if (format->start_time != AV_NOPTS_VALUE)
             start = (double)format->start_time / AV_TIME_BASE;
         {
@@ -3260,6 +3282,7 @@ struct Media {
                 out = nullptr;
                 f.avcodec_free_context(&adec); // no device: play silently
                 for (AVPacket* packet : aq) {
+                    if (!packet) continue; // boundary marker
                     queuedBytes -= packet->size;
                     f.av_packet_free(&packet);
                 }
@@ -3368,14 +3391,26 @@ struct Media {
     // ---- Decoding
 
     // 1 = frame, 0 = needs more data, -1 = finished
-    int Receive(AVCodecContext* dec, std::deque<AVPacket*>& queue)
+    int Receive(AVCodecContext* dec, std::deque<AVPacket*>& queue, bool audio)
     {
         const Ffmpeg& f = GetFfmpeg();
+        bool& wrapping = audio ? aWrapping : vWrapping;
         for (;;) {
             if (stop) return 0;
             const int result = f.avcodec_receive_frame(dec, work);
             if (result == 0) return 1;
-            if (result == AVERROR_EOF) return -1;
+            if (result == AVERROR_EOF) {
+                if (!wrapping) {
+                    // A marker here means looping was enabled during the last drain.
+                    if (queue.empty() || queue.front()) return -1;
+                    queue.pop_front();
+                    wrapping = true;
+                }
+                if (!(audio ? EndAudioLoop() : EndVideoLoop())) return 0;
+                f.avcodec_flush_buffers(dec);
+                wrapping = false;
+                continue;
+            }
             if (queue.empty()) {
                 if (!fileEof) return 0;
                 f.avcodec_send_packet(dec, nullptr);
@@ -3383,6 +3418,11 @@ struct Media {
             }
             AVPacket* packet = queue.front();
             queue.pop_front();
+            if (!packet) { // loop boundary: drain the delayed frames
+                f.avcodec_send_packet(dec, nullptr);
+                wrapping = true;
+                continue;
+            }
             queuedBytes -= packet->size;
             f.avcodec_send_packet(dec, packet); // damaged packets are skipped
             f.av_packet_free(&packet);
@@ -3394,18 +3434,119 @@ struct Media {
         const Ffmpeg& f = GetFfmpeg();
         AVPacket* packet = f.av_packet_alloc();
         if (!packet) return false;
-        if (f.av_read_frame(format, packet) < 0) {
+        const int result = f.av_read_frame(format, packet);
+        if (result < 0) {
+            f.av_packet_free(&packet);
+            if (result == AVERROR_EOF && g_loop) {
+                {
+                    Lock lock(cs);
+                    if (seekTo >= 0) return true; // the seek comes first
+                }
+                if (Wrap()) return true;
+            }
             fileEof = true;
-        } else if (vdec && !still && packet->stream_index == vi) {
+            return true;
+        }
+        if (HasMotion() && packet->stream_index == vi) {
+            const int64_t ts =
+                packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
+            if (ts != AV_NOPTS_VALUE) {
+                const double unit = av_q2d(format->streams[vi]->time_base);
+                const double length =
+                    packet->duration > 0 ? packet->duration * unit : Period();
+                demuxEnd = std::max(demuxEnd, ts * unit - start + length);
+            }
             queuedBytes += packet->size;
             vq.push_back(packet);
+            ++loopPackets;
             return true;
-        } else if (adec && packet->stream_index == ai) {
+        }
+        if (adec && packet->stream_index == ai) {
             queuedBytes += packet->size;
             aq.push_back(packet);
+            ++loopPackets;
             return true;
         }
         f.av_packet_free(&packet);
+        return true;
+    }
+
+    // ---- Looping
+
+    bool HasMotion() const { return vdec && !still; }
+
+    double Period() const // one video frame, in seconds
+    {
+        const AVRational rate = format->streams[vi]->avg_frame_rate;
+        return rate.num > 0 && rate.den > 0 ? (double)rate.den / rate.num : 0.04;
+    }
+
+    double VideoTime(const AVFrame* frame) // local time; tracks where the video ends
+    {
+        const double at = FrameTime(frame, vi, vEndLocal);
+        const double length = frame->duration > 0
+            ? frame->duration * av_q2d(format->streams[vi]->time_base) : Period();
+        vEndLocal = std::max(vEndLocal, at + length);
+        return at;
+    }
+
+    // Rewinds the demuxer only. Queues, decoders and audio keep running.
+    bool Wrap()
+    {
+        const Ffmpeg& f = GetFfmpeg();
+        emptyEofs = loopPackets ? 0 : emptyEofs + 1;
+        const int64_t to = (int64_t)(start * AV_TIME_BASE);
+        if (emptyEofs >= 2 || dryWraps >= 8 ||
+            (f.av_seek_frame(format, -1, to, AVSEEK_FLAG_BACKWARD) < 0 &&
+             f.av_seek_frame(format, -1, to, 0) < 0)) {
+            loopDead = true;
+            return false;
+        }
+        if (HasMotion()) vq.push_back(nullptr);
+        if (adec) aq.push_back(nullptr);
+        videoEnds.push_back(demuxEnd);
+        demuxEnd = 0;
+        loopPackets = 0;
+        ++dryWraps;
+        return true;
+    }
+
+    // The audio decoder is drained: its sample count fixes the boundary.
+    bool EndAudioLoop()
+    {
+        double videoEnd = 0;
+        if (!videoEnds.empty()) {
+            videoEnd = videoEnds.front();
+            videoEnds.pop_front();
+        }
+        const double tail = aLoopOffset + videoEnd - aEnd;
+        if (HasMotion() && tail > 0.1) Silence(tail); // audio much shorter than video
+        const double boundary = aEnd;
+        if (boundary > aLoopOffset) bounds.push_back(boundary);
+        if (HasMotion()) videoMarks.push_back(boundary);
+        aLoopOffset = boundary;
+        aSkip = 0;
+        aLead = true;
+        return true;
+    }
+
+    // False while the audio has not yet decided where the next pass begins.
+    bool EndVideoLoop()
+    {
+        if (adec) {
+            if (videoMarks.empty()) return false;
+            vLoopOffset = videoMarks.front();
+            videoMarks.pop_front();
+        } else {
+            double length = vEndLocal;
+            if (!videoEnds.empty()) {
+                length = std::max(length, videoEnds.front());
+                videoEnds.pop_front();
+            }
+            vLoopOffset += std::max(length, 0.001);
+            bounds.push_back(vLoopOffset);
+        }
+        vEndLocal = vSkip = 0;
         return true;
     }
 
@@ -3419,21 +3560,56 @@ struct Media {
         }
     }
 
-    long long Played() const
+    long long Played()
     {
         MMTIME time = {};
         time.wType = TIME_SAMPLES;
         if (!out || waveOutGetPosition(out, &time, sizeof(time)) != MMSYSERR_NOERROR)
             return 0;
-        return time.wType == TIME_SAMPLES ? time.u.sample : time.u.cb / 4;
+        const bool samples = time.wType == TIME_SAMPLES;
+        const DWORD raw = samples ? time.u.sample : time.u.cb;
+        const DWORD step = raw - lastRaw; // correct across 32-bit wraparound
+        if (step < 0x80000000u) {
+            rawTotal += step;
+            lastRaw = raw;
+        }
+        return samples ? rawTotal : rawTotal / 4;
+    }
+
+    bool Queue(std::unique_ptr<Sound> sound, int samples)
+    {
+        sound->header.lpData = reinterpret_cast<LPSTR>(sound->data.data());
+        sound->header.dwBufferLength = (DWORD)samples * 4;
+        if (waveOutPrepareHeader(out, &sound->header, sizeof(WAVEHDR)) != MMSYSERR_NOERROR)
+            return false;
+        if (waveOutWrite(out, &sound->header, sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
+            waveOutUnprepareHeader(out, &sound->header, sizeof(WAVEHDR));
+            return false;
+        }
+        written += samples;
+        sounds.push_back(std::move(sound));
+        return true;
+    }
+
+    void Silence(double seconds)
+    {
+        const int samples = (int)llround(seconds * kRate);
+        if (samples <= 0) return;
+        if (!audioStarted) {
+            audioStarted = true;
+            audioBase = aEnd;
+        }
+        auto sound = std::make_unique<Sound>();
+        sound->data.assign((size_t)samples * 2, 0);
+        if (Queue(std::move(sound), samples)) aEnd += (double)samples / kRate;
     }
 
     void PlayAudio() // resamples the frame in 'work' and queues it
     {
         const Ffmpeg& f = GetFfmpeg();
-        const double time = FrameTime(work, ai, skip);
+        const double time = FrameTime(work, ai, aSkip);
         if (work->sample_rate <= 0 ||
-            time + (double)work->nb_samples / work->sample_rate < skip)
+            time + (double)work->nb_samples / work->sample_rate < aSkip)
             return;
 
         const int channels = work->ch_layout.nb_channels;
@@ -3468,25 +3644,23 @@ struct Media {
         uint8_t* target = reinterpret_cast<uint8_t*>(sound->data.data());
         const int got = f.swr_convert(swr, &target, most, work->extended_data,
                                       work->nb_samples);
-        if (got <= 0) return;
-        const int gain = g_muted ? 0 : (int)g_volume;
-        for (int i = 0; i < got * 2; ++i)
-            sound->data[i] = (int16_t)(sound->data[i] * gain / 100);
-
-        sound->header.lpData = reinterpret_cast<LPSTR>(sound->data.data());
-        sound->header.dwBufferLength = (DWORD)got * 4;
-        if (waveOutPrepareHeader(out, &sound->header, sizeof(WAVEHDR)) != MMSYSERR_NOERROR)
-            return;
-        if (waveOutWrite(out, &sound->header, sizeof(WAVEHDR)) != MMSYSERR_NOERROR) {
-            waveOutUnprepareHeader(out, &sound->header, sizeof(WAVEHDR));
-            return;
+        if (got < 0) return;
+        const double at = aLoopOffset + time;
+        if (aLead) { // a late-starting audio track keeps its lead-in
+            aLead = false;
+            if (at - aEnd > 0.1) Silence(at - aEnd);
         }
         if (!audioStarted) {
             audioStarted = true;
-            audioBase = time;
+            audioBase = aEnd = at;
         }
-        written += got;
-        sounds.push_back(std::move(sound));
+        // Counts input duration, including samples still inside the resampler.
+        aEnd += (double)work->nb_samples / work->sample_rate;
+        if (!got) return;
+        const int gain = g_muted ? 0 : (int)g_volume;
+        for (int i = 0; i < got * 2; ++i)
+            sound->data[i] = (int16_t)(sound->data[i] * gain / 100);
+        Queue(std::move(sound), got);
     }
 
     // ---- Clock and control
@@ -3520,7 +3694,8 @@ struct Media {
         waveOutReset(out);
         for (auto& s : sounds) waveOutUnprepareHeader(out, &s->header, sizeof(WAVEHDR));
         sounds.clear();
-        written = 0;
+        written = rawTotal = 0;
+        lastRaw = 0;
     }
 
     void ClearQueues()
@@ -3530,6 +3705,11 @@ struct Media {
             queue->clear();
         }
         queuedBytes = 0;
+        for (ReadyFrame& r : ready) GetFfmpeg().av_frame_free(&r.frame);
+        ready.clear();
+        videoEnds.clear();
+        videoMarks.clear();
+        bounds.clear();
     }
 
     void Seek(double target)
@@ -3544,18 +3724,20 @@ struct Media {
         if (vdec && !still) f.avcodec_flush_buffers(vdec);
         if (adec) f.avcodec_flush_buffers(adec);
         f.swr_free(&swr);
-        f.av_frame_unref(pending);
-        havePending = fileEof = aEof = audioStarted = false;
+        fileEof = aEof = audioStarted = false;
+        aWrapping = vWrapping = aLead = loopDead = false;
+        loopPackets = emptyEofs = dryWraps = 0;
+        aLoopOffset = vLoopOffset = playStart = demuxEnd = 0;
         vEof = still;
         showNext = true;
-        skip = wallBase = target;
+        aSkip = vSkip = aEnd = vEndLocal = wallBase = target;
         wallStart = Now();
     }
 
     void Play()
     {
         const Ffmpeg& f = GetFfmpeg();
-        const bool video = vdec && !still;
+        const bool video = HasMotion();
         double reported = -1;
         bool reportedPause = false;
         int dropped = 0;
@@ -3573,16 +3755,24 @@ struct Media {
             if (target >= 0) Seek(target);
             Reclaim();
             bool busy = false;
+            const bool loop = g_loop != 0;
+
+            // Looping was enabled after EOF was read, but before the decoders ended.
+            if (loop && fileEof && !loopDead && (!video || !vEof) && (!adec || !aEof)) {
+                if (Wrap()) fileEof = false;
+            }
 
             const bool hungry = adec && !aEof && written - Played() < kRate / 4;
-            const bool needVideo = video && !vEof && !havePending && vq.empty();
+            const bool needVideo =
+                video && !vEof && ready.size() < kLookahead && vq.empty();
             if (!fileEof && queuedBytes < kMaxPacketBytes &&
                 (needVideo || (hungry && aq.empty())))
                 busy = ReadPacket();
 
             if (hungry) {
-                const int result = Receive(adec, aq);
+                const int result = Receive(adec, aq, true);
                 if (result == 1) {
+                    dryWraps = 0;
                     PlayAudio();
                     f.av_frame_unref(work);
                     busy = true;
@@ -3591,13 +3781,16 @@ struct Media {
                 }
             }
 
-            if (video && !vEof && !havePending) {
-                const int result = Receive(vdec, vq);
+            if (video && !vEof && ready.size() < kLookahead) {
+                const int result = Receive(vdec, vq, false);
                 if (result == 1) {
-                    pendingTime = FrameTime(work, vi, Clock());
-                    if (pendingTime >= skip - 0.01) {
-                        f.av_frame_move_ref(pending, work);
-                        havePending = true;
+                    dryWraps = 0;
+                    const double local = VideoTime(work);
+                    AVFrame* frame =
+                        local >= vSkip - 0.01 ? f.av_frame_alloc() : nullptr;
+                    if (frame) {
+                        f.av_frame_move_ref(frame, work);
+                        ready.push_back({ frame, local + vLoopOffset });
                     } else {
                         f.av_frame_unref(work);
                     }
@@ -3607,13 +3800,26 @@ struct Media {
                 }
             }
 
-            double clock = Clock();
-            if (havePending && (showNext || (!pause && pendingTime <= clock + 0.005))) {
+            const double clock = Clock();
+            double stopAt = HUGE_VAL; // where playback ends if looping was turned off
+            if (loop) {
+                while (!bounds.empty() && clock >= bounds.front()) {
+                    playStart = bounds.front();
+                    bounds.pop_front();
+                }
+            } else if (!bounds.empty()) {
+                stopAt = bounds.front();
+            }
+
+            if (!ready.empty() && ready.front().time < stopAt - 0.001 &&
+                (showNext || (!pause && ready.front().time <= clock + 0.005))) {
+                ReadyFrame next = ready.front();
+                ready.pop_front();
                 f.av_frame_unref(last);
-                f.av_frame_move_ref(last, pending);
-                havePending = false;
+                f.av_frame_move_ref(last, next.frame);
+                f.av_frame_free(&next.frame);
                 // Skip conversion of late frames, but never of all of them.
-                if (showNext || pendingTime > clock - 0.1 || ++dropped > 4) {
+                if (showNext || next.time > clock - 0.1 || ++dropped > 4) {
                     Present();
                     dropped = 0;
                 }
@@ -3621,18 +3827,22 @@ struct Media {
                 busy = true;
             }
 
-            const bool finished = (!video || (vEof && !havePending)) &&
-                                  (!adec || (aEof && sounds.empty()));
+            const bool drained = (!video || (vEof && ready.empty())) &&
+                                 (!adec || (aEof && sounds.empty()));
+            const bool finished = drained || clock >= stopAt - 0.001;
             bool report;
             {
                 Lock lock(cs);
                 if (finished && !ended && seekTo < 0) {
-                    if (g_loop && !paused) seekTo = 0; // start over
+                    if (loop && !paused && !loopDead) seekTo = 0; // fallback restart
                     else ended = paused = true;
                 }
-                if (seekTo < 0)
-                    position = ended && duration > 0 ? duration
-                                                     : std::max(0.0, clock);
+                if (seekTo < 0) {
+                    double at = std::max(0.0, clock - playStart);
+                    if (duration > 0)
+                        at = std::min(at, std::max(0.0, duration - 0.001));
+                    position = ended && duration > 0 ? duration : at;
+                }
                 report = fabs(position - reported) >= 0.25 || paused != reportedPause;
                 if (report) {
                     reported = position;
@@ -3643,8 +3853,9 @@ struct Media {
 
             if (!busy) {
                 DWORD wait = 10;
-                if (havePending && !pause)
-                    wait = (DWORD)std::clamp((pendingTime - clock) * 1000, 1.0, 10.0);
+                if (!ready.empty() && !pause)
+                    wait = (DWORD)std::clamp(
+                        (ready.front().time - clock) * 1000, 1.0, 10.0);
                 else if (pause)
                     wait = 100;
                 WaitForSingleObject(wake, wait);
@@ -3663,7 +3874,6 @@ struct Media {
         if (f.ok) {
             ClearQueues();
             f.av_frame_free(&work);
-            f.av_frame_free(&pending);
             f.av_frame_free(&last);
             f.av_freep(&scaled);
             scaledBytes = 0;
