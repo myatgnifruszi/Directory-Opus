@@ -1,5 +1,7 @@
 XMP-xmp:Advisory
 XMP-dc:Creator
+XMP-iptcExt:CreatorIdentifier
+XMP-iptcCore:CreatorAddress
 XMP-dc:Date
 XMP-dc:Description
 XMP-dc:Identifier
