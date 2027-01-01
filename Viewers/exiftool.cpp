@@ -476,7 +476,7 @@ struct MetaLayout { // 96-DPI units, fractional so physical pixels round-trip ex
     double w, h, divider; // h is the maximum height budget
 };
 struct MetaGeometry { int x, y, w, h, divider; }; // physical pixels, screen x/y
-enum { kZoneNone, kZoneLeft, kZoneRight, kZoneDivider, kZoneValue };
+enum { kZoneNone, kZoneLeft, kZoneRight, kZoneDivider, kZoneValue, kZoneMove };
 static const int kMinWidth = 120, kMinColumn = 24; // 96-DPI units
 static const int kEdgeGrip = 6;
 
@@ -1296,7 +1296,9 @@ struct Overlay {
     UINT dpi = 96;          // DPI last rendered
     int drag = kZoneNone;
     MetaGeometry start = {}, live = {}; // physical pixels while dragging
-    int anchorX = 0;                   // cursor x of the button press
+    int anchorX = 0, anchorY = 0;      // cursor position of the button press
+    bool held = false;                 // hidden while the button is down elsewhere
+    bool moveHover = false;            // Alt is held over the overlay
     struct Row { int top, bottom; std::wstring value; };
     std::vector<Row> rows; // non-empty values of the frame on screen
 };
@@ -1426,11 +1428,26 @@ static bool PrimaryDown() // GetAsyncKeyState reports physical buttons
     return (GetAsyncKeyState(key) & 0x8000) != 0;
 }
 
+// Asynchronous: this thread need not own the keyboard focus.
+static bool AltDown() { return (GetAsyncKeyState(VK_MENU) & 0x8000) != 0; }
+
 static POINT CursorPoint()
 {
     POINT p = { -1000000, -1000000 }; // hits nothing if the query fails
     GetCursorPos(&p);
     return p;
+}
+
+// Latches while the primary button is held outside the overlay, until release.
+static bool MetaHeld(Overlay& o)
+{
+    if (!PrimaryDown()) {
+        o.held = false;
+    } else if (!o.held && !o.drag) {
+        RECT r = {};
+        o.held = GetWindowRect(o.window, &r) && !PtInRect(&r, CursorPoint());
+    }
+    return o.held;
 }
 
 // The copyable row under a client point, or null.
@@ -1472,6 +1489,7 @@ static int HitZone(const Overlay& o, POINT p)
     RECT r = {};
     if (!IsWindowVisible(o.window) || !GetWindowRect(o.window, &r) || !PtInRect(&r, p))
         return kZoneNone;
+    if (AltDown()) return kZoneMove; // overrides every other zone
     const int x = p.x - r.left;
     const int edge = MetaPx(kEdgeGrip, o.dpi);
     if (x < edge) return kZoneLeft;
@@ -1481,7 +1499,12 @@ static int HitZone(const Overlay& o, POINT p)
     return kZoneNone;
 }
 
-static void SetSizeCursor() { SetCursor(LoadCursorW(nullptr, IDC_SIZEWE)); }
+static void SetZoneCursor(int zone)
+{
+    SetCursor(LoadCursorW(nullptr, zone == kZoneMove    ? IDC_SIZEALL
+                                   : zone == kZoneValue ? IDC_ARROW
+                                                        : IDC_SIZEWE));
+}
 
 static void SetClickThrough(HWND window, bool on)
 {
@@ -1491,16 +1514,23 @@ static void SetClickThrough(HWND window, bool on)
     if (wanted != style) SetWindowLongPtrW(window, GWL_EXSTYLE, wanted);
 }
 
-static void BeginDrag(Overlay& o, int zone, int x)
+static void BeginDrag(Overlay& o, int zone, POINT at)
 {
-    o.anchorX = x;
-    o.start = o.live = ResolveGeometry(o.viewer, CurrentLayout());
+    o.anchorX = at.x;
+    o.anchorY = at.y;
+    o.start = ResolveGeometry(o.viewer, CurrentLayout());
+    RECT r = {};
+    if (zone == kZoneMove && GetWindowRect(o.window, &r)) {
+        o.start.x = r.left; // where it is drawn, after the bottom-edge clamp
+        o.start.y = r.top;
+    }
+    o.live = o.start;
     o.drag = zone;
     SetClickThrough(o.window, false);
     // Mouse capture is only reliable for the foreground window's thread.
     SetForegroundWindow(GetAncestor(o.viewer, GA_ROOT));
     SetCapture(o.window);
-    SetSizeCursor();
+    SetZoneCursor(zone);
 }
 
 static void EndDrag(Overlay& o)
@@ -1508,15 +1538,17 @@ static void EndDrag(Overlay& o)
     if (o.drag == kZoneNone) return;
     o.drag = kZoneNone; // first: ReleaseCapture re-enters through WM_CAPTURECHANGED
     if (GetCapture() == o.window) ReleaseCapture();
+    SetClickThrough(o.window, true); // PollMouse reopens it over a zone
     const MetaGeometry g = o.live, s = o.start;
-    if (g.x == s.x && g.w == s.w && g.divider == s.divider) return; // unchanged
+    if (g.x == s.x && g.y == s.y && g.w == s.w && g.divider == s.divider)
+        return; // unchanged
 
     // Only overwrite what the drag changed, so temporary clamps are not persisted.
     const RECT area = TargetArea(o.viewer);
     const double unit = 96.0 / o.dpi;
     MetaLayout out = CurrentLayout();
     if (!out.hasPos || g.x != s.x || g.w != s.w) out.x = (g.x - area.left) * unit;
-    if (!out.hasPos) out.y = (g.y - area.top) * unit;
+    if (!out.hasPos || g.y != s.y) out.y = (g.y - area.top) * unit;
     if (!out.hasSize || g.w != s.w) out.w = g.w * unit;
     if (!out.hasSize) out.h = g.h * unit;
     if (!out.hasDivider || g.divider != s.divider) out.divider = g.divider * unit;
@@ -1556,7 +1588,6 @@ static bool Render(Overlay& o, const MetaGeometry& g, const RECT& mon, UINT dpi)
 
     const std::vector<MetaField>& fields = *o.list;
     std::vector<int> lines;
-    std::vector<char> cut(fields.size(), 0);
     long long total = 0;
     for (const MetaField& f : fields) {
         RECT r = { 0, 0, width - valueX, 0 };
@@ -1568,7 +1599,6 @@ static bool Render(Overlay& o, const MetaGeometry& g, const RECT& mon, UINT dpi)
         const auto tallest = std::max_element(lines.begin(), lines.end());
         if (tallest == lines.end() || *tallest <= 1) break;
         --*tallest;
-        cut[tallest - lines.begin()] = 1;
         total -= line;
     }
 
@@ -1578,10 +1608,7 @@ static bool Render(Overlay& o, const MetaGeometry& g, const RECT& mon, UINT dpi)
     for (; count < fields.size(); ++count) {
         const int room = (maxHeight - 1 - bottom) / line;
         if (room <= 0) break;
-        if (lines[count] > room) {
-            lines[count] = room;
-            cut[count] = 1;
-        }
+        lines[count] = std::min(lines[count], room);
         bottom += lines[count] * line;
     }
     const int finalHeight = bottom + 1;
@@ -1608,8 +1635,7 @@ static bool Render(Overlay& o, const MetaGeometry& g, const RECT& mon, UINT dpi)
             RECT right = { valueX, y, width, y + h };
             DrawTextW(dc, fields[i].label.c_str(), -1, &left,
                       DT_RIGHT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-            DrawTextW(dc, fields[i].value.c_str(), -1, &right,
-                      wrap | (cut[i] ? DT_END_ELLIPSIS : 0));
+            DrawTextW(dc, fields[i].value.c_str(), -1, &right, wrap);
             if (!fields[i].value.empty())
                 rows.push_back({ y, y + h, fields[i].value });
             y += h;
@@ -1682,6 +1708,10 @@ static void Refresh(Overlay& o)
         ShowWindow(o.window, SW_HIDE);
         return;
     }
+    if (MetaHeld(o)) { // o.list and o.dirty are kept for the release
+        ShowWindow(o.window, SW_HIDE);
+        return;
+    }
     const RECT mon = MetaMonitorRect(o.viewer);
     const UINT dpi = MetaDpi(o.viewer);
     const MetaGeometry g =
@@ -1726,6 +1756,12 @@ static void DragUpdate(Overlay& o)
         g.w = right - g.x;
     } else if (o.drag == kZoneRight) {
         g.w = MetaClamp(g.w + dx, minW, m.right - g.x);
+    } else if (o.drag == kZoneMove) {
+        RECT r = {};
+        if (!GetWindowRect(o.window, &r)) return;
+        g.x = MetaClamp(g.x + dx, m.left, m.right - (r.right - r.left));
+        g.y = MetaClamp(g.y + (p.y - o.anchorY), m.top,
+                        m.bottom - (r.bottom - r.top));
     } else {
         g.divider += dx;
     }
@@ -1746,8 +1782,17 @@ static void PollMouse(Overlay& o)
         }
         return;
     }
+    const bool wasHeld = o.held;
+    if (MetaHeld(o) != wasHeld) Refresh(o); // hide or restore at once
     if (PrimaryDown()) return; // do not interfere with a press or drag elsewhere
-    SetClickThrough(o.window, HitZone(o, CursorPoint()) == kZoneNone);
+    POINT p = {};
+    if (!GetCursorPos(&p)) return;
+    const int zone = HitZone(o, p);
+    SetClickThrough(o.window, zone == kZoneNone);
+    if ((zone == kZoneMove) != o.moveHover) {
+        o.moveHover = zone == kZoneMove;
+        SetCursorPos(p.x, p.y); // a still mouse gets no WM_SETCURSOR otherwise
+    }
 }
 
 static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -1781,8 +1826,7 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 const int zone = o->drag ? o->drag : HitZone(*o, CursorPoint());
                 if (!zone) break;
                 // The class has no cursor, so the arrow must be set explicitly.
-                if (zone == kZoneValue) SetCursor(LoadCursorW(nullptr, IDC_ARROW));
-                else SetSizeCursor();
+                SetZoneCursor(zone);
                 return TRUE;
             }
             case WM_LBUTTONDOWN: {
@@ -1791,7 +1835,9 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 ClientToScreen(hwnd, &at);
                 const int zone = HitZone(*o, at);
                 if (zone && zone != kZoneValue) {
-                    BeginDrag(*o, zone, at.x);
+                    // Lets Windows see the click, so releasing Alt skips the menu.
+                    if (zone == kZoneMove) DefWindowProcW(hwnd, msg, wp, lp);
+                    BeginDrag(*o, zone, at);
                     DragUpdate(*o);
                 }
                 return 0;
@@ -1816,7 +1862,7 @@ static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
             case WM_MOUSEMOVE:
                 if (o->drag) {
-                    SetSizeCursor(); // no WM_SETCURSOR while captured
+                    SetZoneCursor(o->drag); // no WM_SETCURSOR while captured
                     DragUpdate(*o);
                 }
                 return 0;
@@ -1867,6 +1913,7 @@ static void OnViewerMessage(HWND hwnd, UINT msg, LPARAM lp)
     case DVPLUGINMSG_CLEAR:
     case DVPLUGINMSG_CLEARFORDELETE:
     case WM_DESTROY:
+    case WM_LBUTTONDOWN:
     case WM_LBUTTONUP:
     case WM_CAPTURECHANGED:
         break;
