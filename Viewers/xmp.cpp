@@ -382,7 +382,7 @@ static XmpRequest XmpParseRequest(const std::string& line)
     return r;
 }
 
-static std::string XmpArguments(const std::vector<XmpRequest>& requests, bool showMissing)
+static std::string XmpArguments(const std::vector<XmpRequest>& requests)
 {
     std::string args = "-charset\nfilename=utf8\n-charset\nutf8\n"
                        "-G0:1\n-s\n-a\n-ec\n-sep\n, \n";
@@ -391,7 +391,6 @@ static std::string XmpArguments(const std::vector<XmpRequest>& requests, bool sh
         if (r.valid)
             args += "-" + (r.group.empty() ? std::string("All") : r.group) + ":" +
                     r.name + "\n";
-    if (showMissing) args += "-XMP:All\n"; // tells whether the file has any XMP
     return args;
 }
 
@@ -434,9 +433,11 @@ static std::wstring XmpTitle(const std::string& s)
     return w;
 }
 
-static XmpList XmpSelect(const ExifTags& raw, const std::vector<XmpRequest>& requests,
-                         bool showMissing)
+static XmpList XmpSelect(const ExifTags& raw, const std::vector<XmpRequest>& requests)
 {
+    bool hasXmp = false;
+    for (const ExifTag& t : raw)
+        if (t.group.compare(0, 3, "XMP") == 0) { hasXmp = true; break; }
     std::vector<std::vector<size_t>> hits(requests.size());
     std::vector<char> used(raw.size(), 0);
     const auto score = [&](size_t i) { // filled first, then XMP
@@ -470,9 +471,9 @@ static XmpList XmpSelect(const ExifTags& raw, const std::vector<XmpRequest>& req
             fields->push_back({ !r.wild && !r.label.empty() ? XmpWide(r.label)
                                                             : XmpTitle(raw[i].name),
                                 XmpWide(XmpClean(raw[i].value)) });
-        if (!showMissing || raw.empty() || r.wild || !hits[w].empty()) continue;
+        if (!hasXmp || !r.valid || r.wild || !hits[w].empty()) continue;
         bool covered = false; // already shown by an overlapping line
-        for (size_t i = 0; r.valid && i < raw.size() && !covered; ++i)
+        for (size_t i = 0; i < raw.size() && !covered; ++i)
             covered = used[i] && XmpMatches(r, raw[i]);
         if (!covered)
             fields->push_back({ r.label.empty() ? XmpTitle(r.name) : XmpWide(r.label),
@@ -658,7 +659,6 @@ static void SaveXmpLayout(const XmpLayout& layout)
 struct XmpStore {
     GlobalMutex mutex;
     std::vector<std::string> wanted;
-    bool showMissing = false;     // "@ShowMissing" in xmp.txt
     unsigned long long stamp = 0; // of the file named by XmpLayoutStore::file
     std::unordered_map<std::wstring, XmpList> cache;
 };
@@ -705,7 +705,6 @@ static void XmpReload(XmpStore& store)
     XmpLayout layout = {};
 
     store.wanted.clear();
-    store.showMissing = false;
     for (size_t p = 0; p < text.size();) {
         size_t end = text.find('\n', p);
         if (end == std::string::npos) end = text.size();
@@ -716,9 +715,7 @@ static void XmpReload(XmpStore& store)
         line = line.substr(a, line.find_last_not_of(" \t\r") - a + 1);
         if (line[0] == '@') { // directives are never tag names
             double v[2] = {};
-            if (lstrcmpiA(line.c_str(), "@ShowMissing") == 0) {
-                store.showMissing = true;
-            } else if (StrCmpNIA(line.c_str(), "@Pos=", 5) == 0) {
+            if (StrCmpNIA(line.c_str(), "@Pos=", 5) == 0) {
                 if (XmpParseUnits(line.c_str() + 5, v, 2)) {
                     layout.x = v[0];
                     layout.y = v[1];
@@ -1090,7 +1087,7 @@ static XmpList LookupXmp(const std::wstring& path, long long entry, bool prefetc
     if (prefetch && InterlockedCompareExchange(&g_xmpQueued, 0, 0)) return nullptr;
     if (!tool.Ensure()) return XmpNotice(L"codec\\exiftool.exe did not load");
     std::string reply;
-    if (!tool.Execute(XmpArguments(requests, store.showMissing) + XmpUtf8(target) + "\n",
+    if (!tool.Execute(XmpArguments(requests) + XmpUtf8(target) + "\n",
                       reply)) // not cached, so a later visit retries
         return XmpNotice(tool.Answered() ? L"codec\\exiftool.exe stopped responding"
                                          : L"codec\\exiftool.exe did not load");
@@ -1099,7 +1096,7 @@ static XmpList LookupXmp(const std::wstring& path, long long entry, bool prefetc
         raw.erase(std::remove_if(raw.begin(), raw.end(), [](const ExifTag& t) {
                       return t.group.find("System") != std::string::npos;
                   }), raw.end());
-    const XmpList list = XmpSelect(raw, requests, store.showMissing);
+    const XmpList list = XmpSelect(raw, requests);
     if (store.cache.size() >= 500) store.cache.clear();
     store.cache.emplace(id, list);
     return list;
